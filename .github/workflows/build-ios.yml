@@ -28,7 +28,7 @@ permissions:
 jobs:
   build:
     name: Build GroupIntercom
-    runs-on: macos-latest
+    runs-on: macos-15
 
     steps:
       - name: Check out code
