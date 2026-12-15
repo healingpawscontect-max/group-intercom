@@ -9,9 +9,12 @@ struct Member: Identifiable, Equatable {
 }
 
 struct FoundGroup: Identifiable {
-    let id: UUID          // peripheral identifier
+    var id: UUID          // peripheral identifier (updates on re-sighting)
     var name: String      // host display name
-    let peripheral: CBPeripheral
+    var code: String = "" // 4-digit session code (v1.3), "" for old hosts
+    var rssi: Int = -127
+    var lastSeen = Date()
+    var peripheral: CBPeripheral
 }
 
 enum GroupMode: Equatable {
@@ -44,6 +47,11 @@ final class IntercomViewModel: NSObject, ObservableObject {
     @Published private(set) var bluetoothStateText: String = "Unknown"
     @Published private(set) var iAmSpeaking = false
     @Published private(set) var pttHeld = false
+    // v1.3 session identity + proof-of-life counters
+    @Published private(set) var groupCode: String = ""
+    @Published private(set) var txPackets = 0
+    @Published private(set) var rxPackets = 0
+    @Published private(set) var txDropped = 0
 
     var inGroup: Bool { mode == .hosting || mode == .client }
     var someoneElseTalking: Bool {
@@ -68,6 +76,15 @@ final class IntercomViewModel: NSObject, ObservableObject {
     private var scanDeadline: DispatchWorkItem?
     private var seenDeviceIds: Set<UUID> = []
     private var floorRequested = false
+    private var audioSubscribed = false
+    private var controlSubscribed = false
+    private var helloStarted = false
+    private var lastHostMessageAt: Date?
+    private var heartbeatTimer: Timer?
+    private var floorRetryTimer: Timer?
+    private var rxLoggedOnce = false
+    private var txDropLoggedOnce = false
+    private var actionInFlight = false
 
     // Host side
     private var mutableAudioChar: CBMutableCharacteristic?
@@ -78,12 +95,14 @@ final class IntercomViewModel: NSObject, ObservableObject {
         var name: String = ""
         var subscribedAudio = false
         var subscribedControl = false
+        var lastSeen = Date()
     }
     private var hostClients: [UUID: HostClient] = [:]
     private var pendingControlNotifies: [(Data, [CBCentral]?)] = []
     private var burstDeadline: DispatchWorkItem?
     private var serviceAdded = false
     private var wantAdvertise = false
+    private var hostGeneration = 0
 
     // MARK: Audio
     let audio = AudioIO()
@@ -158,7 +177,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
         lines.append(audio.outputVolumePercent > 0
             ? "✓ Volume \(audio.outputVolumePercent)%"
             : "✗ Volume is 0% — turn it up")
-        lines.append("• \(UIDevice.current.name), iOS \(UIDevice.current.systemVersion), app Version 1.2")
+        lines.append("• \(UIDevice.current.name), iOS \(UIDevice.current.systemVersion), app Version 1.3")
         checkLines = lines
         log("Check complete. Any ✗ line is the problem to fix first.")
         if !audio.micPermissionGranted {
@@ -181,14 +200,18 @@ final class IntercomViewModel: NSObject, ObservableObject {
     // MARK: - Create group (host)
 
     func createGroup() {
-        guard mode == .idle || mode == .scanning else { return }
+        guard mode == .idle || mode == .scanning, !actionInFlight else { return }
+        actionInFlight = true
         stopScan()
         guard peripheralManager.state == .poweredOn else {
+            actionInFlight = false
             log("ERROR: Bluetooth is \(stateText(peripheralManager.state)). Turn Bluetooth on, then tap Create Group again.")
             return
         }
         audio.requestMicPermission { [weak self] granted in
             guard let self = self else { return }
+            self.actionInFlight = false
+            guard self.mode == .idle || self.mode == .scanning else { return }
             if !granted {
                 self.log("ERROR: Microphone permission denied. Enable it in Settings > Group Intercom.")
             }
@@ -197,15 +220,28 @@ final class IntercomViewModel: NSObject, ObservableObject {
     }
 
     private func startHosting() {
+        hostGeneration += 1
         mode = .hosting
         myId = IntercomProtocol.hostId
         speakerId = IntercomProtocol.noSpeaker
+        groupCode = String(format: "%04d", Int.random(in: 1000...9999))
+        txPackets = 0; rxPackets = 0; txDropped = 0
+        rxLoggedOnce = false; txDropLoggedOnce = false
+        lastRxSeq = [:]
+        foundGroups = []
         members = [Member(id: 0, name: cachedName)]
         hostClients = [:]
         pendingControlNotifies = []
         audio.activateSession()
         updatePacketSize()
+        startHeartbeat()
 
+        if serviceAdded && (mutableAudioChar == nil || mutableControlChar == nil) {
+            // Stale flag from a previous session (v1.2 could advertise a
+            // service that no longer exists). Rebuild from scratch.
+            peripheralManager.removeAllServices()
+            serviceAdded = false
+        }
         if !serviceAdded {
             let audioChar = CBMutableCharacteristic(
                 type: audioUUID,
@@ -223,7 +259,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
             service.characteristics = [audioChar, controlChar]
             wantAdvertise = true
             peripheralManager.add(service)
-            log("Creating group…")
+            log("Creating group… Code \(groupCode) — the other phones must join THIS code.")
         } else {
             startAdvertising()
         }
@@ -233,22 +269,28 @@ final class IntercomViewModel: NSObject, ObservableObject {
         // iOS allows only local name + service UUIDs in advertising.
         // Android's scanner falls back to the device/local name, and the
         // real host name also arrives in WELCOME/ROSTER.
+        // "Name #1234": joiners see the session code on the button and
+        // cannot silently join a stale old group.
+        let shortName = String(cachedName.prefix(10))
         peripheralManager.startAdvertising([
             CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
-            CBAdvertisementDataLocalNameKey: cachedName
+            CBAdvertisementDataLocalNameKey: "\(shortName) #\(groupCode)"
         ])
     }
 
     // MARK: - Join group (client)
 
     func joinGroupTapped() {
-        guard mode == .idle else { return }
+        guard mode == .idle, !actionInFlight else { return }
         guard centralManager.state == .poweredOn else {
             log("ERROR: Bluetooth is \(stateText(centralManager.state)). Turn Bluetooth on, then tap Join Group again.")
             return
         }
+        actionInFlight = true
         audio.requestMicPermission { [weak self] granted in
             guard let self = self else { return }
+            self.actionInFlight = false
+            guard self.mode == .idle else { return }
             if !granted {
                 self.log("ERROR: Microphone permission denied. Enable it in Settings > Group Intercom.")
             }
@@ -279,6 +321,16 @@ final class IntercomViewModel: NSObject, ObservableObject {
         }
         scanDeadline = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+        // Expire stale groups while scanning: a host that left/recreated
+        // must not stay tappable (phones joined different sessions).
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+            guard let self = self, self.mode == .scanning else {
+                timer.invalidate()
+                return
+            }
+            let cutoff = Date().addingTimeInterval(-7)
+            self.foundGroups.removeAll { $0.lastSeen < cutoff }
+        }
     }
 
     private func stopScan() {
@@ -294,6 +346,18 @@ final class IntercomViewModel: NSObject, ObservableObject {
         stopScan()
         mode = .joining
         welcomed = false
+        helloStarted = false
+        audioSubscribed = false
+        controlSubscribed = false
+        floorRequested = false
+        lastRxSeq = [:]
+        txPackets = 0; rxPackets = 0; txDropped = 0
+        rxLoggedOnce = false; txDropLoggedOnce = false
+        groupCode = group.code
+        foundGroups = []
+        audioCharacteristic = nil
+        controlCharacteristic = nil
+        lastHostMessageAt = Date()
         myId = -1
         speakerId = IntercomProtocol.noSpeaker
         members = []
@@ -301,7 +365,9 @@ final class IntercomViewModel: NSObject, ObservableObject {
         hostPeripheral = peripheral
         peripheral.delegate = self
         audio.activateSession()
-        log("Connecting to \(group.name)'s group…")
+        startHeartbeat()
+        log("Connecting to \(group.name)'s group…"
+            + (group.code.isEmpty ? "" : " Code \(group.code)"))
         centralManager.connect(peripheral, options: nil)
 
         joinDeadline?.cancel()
@@ -322,40 +388,93 @@ final class IntercomViewModel: NSObject, ObservableObject {
         floorRequested = false
         helloTimer?.invalidate()
         helloTimer = nil
+        floorRetryTimer?.invalidate()
+        floorRetryTimer = nil
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
         joinDeadline?.cancel()
         stopScan()
+        hostGeneration += 1
+        wantAdvertise = false
 
         if mode == .client || mode == .joining {
             if let peripheral = hostPeripheral {
                 if mode == .client {
                     sendControlToHost(IntercomProtocol.msgBye)
                 }
-                centralManager.cancelPeripheralConnection(peripheral)
+                // Give BYE a moment to leave before cancelling (v1.2
+                // cancelled instantly, leaving a ghost member on host).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    if self?.hostPeripheral?.identifier != peripheral.identifier {
+                        self?.centralManager.cancelPeripheralConnection(peripheral)
+                    }
+                }
+                peripheral.delegate = nil
             }
         }
         if mode == .hosting {
             peripheralManager.stopAdvertising()
-            // Tell clients the group ended (best effort), then drop service.
             broadcastControl(IntercomProtocol.msgSpeaker + "|-1")
-            peripheralManager.removeAllServices()
+            // Let the final broadcast flush before dropping the service.
+            let manager = peripheralManager!
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                manager.removeAllServices()
+            }
             serviceAdded = false
             mutableAudioChar = nil
             mutableControlChar = nil
             hostClients = [:]
+            pendingControlNotifies = []
             burstDeadline?.cancel()
         }
         hostPeripheral = nil
         audioCharacteristic = nil
         controlCharacteristic = nil
         welcomed = false
+        helloStarted = false
+        audioSubscribed = false
+        controlSubscribed = false
+        lastRxSeq = [:]
+        seenDeviceIds = []
+        devicesSeen = 0
         mode = .idle
         myId = -1
         speakerId = IntercomProtocol.noSpeaker
         members = []
         foundGroups = []
+        groupCode = ""
         audio.deactivateSession()
         if !silent {
             log("You left the group.")
+        }
+    }
+
+    // MARK: - Heartbeat (v1.3)
+
+    private func startHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = Timer.scheduledTimer(
+            withTimeInterval: IntercomProtocol.heartbeatSeconds, repeats: true
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            if self.mode == .client {
+                self.sendControlToHost(IntercomProtocol.msgPing)
+                if let last = self.lastHostMessageAt,
+                   Date().timeIntervalSince(last) > IntercomProtocol.linkTimeoutSeconds {
+                    self.log("ERROR: Connection to the group was lost (host stopped responding). Tap Join Group to rejoin.")
+                    self.leaveGroup(silent: true)
+                }
+            } else if self.mode == .hosting {
+                let cutoff = Date().addingTimeInterval(
+                    -IntercomProtocol.linkTimeoutSeconds)
+                let stale = self.hostClients.values.filter {
+                    $0.id > 0 && $0.lastSeen < cutoff
+                }
+                for client in stale {
+                    self.log("\(client.name) stopped responding and was removed. They can tap Join Group again.")
+                    self.removeHostClient(client.central.identifier, reason: "left")
+                }
+            }
         }
     }
 
@@ -383,15 +502,31 @@ final class IntercomViewModel: NSObject, ObservableObject {
                 floorRequested = true
                 sendControlToHost(IntercomProtocol.msgFloorReq)
                 log("Asking the host for permission to talk…")
+                startFloorRetry()
             } else {
                 log("Someone else is talking. Wait for them to finish.")
             }
         }
     }
 
+    private func startFloorRetry() {
+        floorRetryTimer?.invalidate()
+        floorRetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) {
+            [weak self] timer in
+            guard let self = self, self.mode == .client, self.pttHeld,
+                  self.floorRequested, !self.iAmSpeaking else {
+                timer.invalidate()
+                return
+            }
+            self.sendControlToHost(IntercomProtocol.msgFloorReq)
+        }
+    }
+
     func pttReleased() {
         guard pttHeld else { return }
         pttHeld = false
+        floorRetryTimer?.invalidate()
+        floorRetryTimer = nil
         switch mode {
         case .hosting:
             if iAmSpeaking {
@@ -406,7 +541,9 @@ final class IntercomViewModel: NSObject, ObservableObject {
                 stopSpeakingLocally()
                 sendControlToHost(IntercomProtocol.msgFloorRel)
                 log("You finished talking. Someone else can talk now.")
-            } else if floorRequested {
+            } else if floorRequested || speakerId == myId {
+                // Also release a floor granted just as the button came up,
+                // otherwise it stays stuck on us and blocks the group.
                 floorRequested = false
                 sendControlToHost(IntercomProtocol.msgFloorRel)
             }
@@ -419,7 +556,17 @@ final class IntercomViewModel: NSObject, ObservableObject {
         guard !iAmSpeaking else { return }
         encoder.reset()
         firstPacketOfBurst = true
-        audio.startMic()
+        updatePacketSize()
+        guard audio.startMic() else {
+            log("ERROR: Microphone did not start. Check the microphone permission (Run Check), then try again.")
+            if mode == .hosting, speakerId == IntercomProtocol.hostId {
+                setSpeakerAsHost(IntercomProtocol.noSpeaker)
+            } else if mode == .client {
+                floorRequested = false
+                sendControlToHost(IntercomProtocol.msgFloorRel)
+            }
+            return
+        }
         iAmSpeaking = true
         if members.count <= 1 {
             log("You are talking, but nobody else has joined yet.")
@@ -443,7 +590,9 @@ final class IntercomViewModel: NSObject, ObservableObject {
             let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
             if maxWrite > 0 { mtu = maxWrite + 3 }
         } else if mode == .hosting {
-            let lengths = hostClients.values.map { $0.central.maximumUpdateValueLength }
+            let lengths = hostClients.values
+                .filter { $0.subscribedAudio }
+                .map { $0.central.maximumUpdateValueLength }
             if let smallest = lengths.min(), smallest > 0 {
                 mtu = smallest + 3
             }
@@ -464,13 +613,31 @@ final class IntercomViewModel: NSObject, ObservableObject {
 
         if mode == .hosting {
             notifyAudio(packet, to: nil) // all subscribed clients
+            txPackets += 1
         } else if mode == .client,
                   let peripheral = hostPeripheral,
                   let characteristic = audioCharacteristic {
-            if peripheral.canSendWriteWithoutResponse {
+            let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
+            if maxWrite > 0, packet.count > maxWrite {
+                txDropped += 1
+                if !txDropLoggedOnce {
+                    txDropLoggedOnce = true
+                    log("WARNING: Voice packet too large for this Bluetooth link (\(packet.count) > \(maxWrite) bytes). Rejoining usually fixes the packet size.")
+                    updatePacketSize()
+                }
+            } else if peripheral.canSendWriteWithoutResponse {
                 peripheral.writeValue(packet, for: characteristic, type: .withoutResponse)
+                txPackets += 1
+            } else {
+                // Queue full: drop (next packet decodes independently)
+                // but COUNT it — v1.2 dropped silently while the UI
+                // said "You are talking".
+                txDropped += 1
+                if !txDropLoggedOnce {
+                    txDropLoggedOnce = true
+                    log("WARNING: Bluetooth is busy, some voice packets are dropping. Move closer to the host.")
+                }
             }
-            // else: drop this packet; next one decodes independently.
         }
     }
 
@@ -482,6 +649,11 @@ final class IntercomViewModel: NSObject, ObservableObject {
             return // duplicate / out of order
         }
         lastRxSeq[header.senderId] = header.seq
+        rxPackets += 1
+        if !rxLoggedOnce {
+            rxLoggedOnce = true
+            log("Voice received ✓ Someone is talking to you.")
+        }
         decoder.setState(predictor: header.predictor, index: header.index)
         let pcm = decoder.decodeBlock(header.payload)
         audio.play(pcm: pcm)
@@ -506,6 +678,7 @@ extension IntercomViewModel: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothStateText = stateText(central.state)
         if central.state != .poweredOn {
+            foundGroups = []
             if mode == .scanning || mode == .joining || mode == .client {
                 log("ERROR: Bluetooth turned \(stateText(central.state)). Group connection lost.")
                 leaveGroup(silent: true)
@@ -522,24 +695,44 @@ extension IntercomViewModel: CBCentralManagerDelegate {
             devicesSeen = seenDeviceIds.count
         }
         guard mode == .scanning else { return }
-        if foundGroups.contains(where: { $0.id == peripheral.identifier }) { return }
-
-        var hostName: String? = nil
+        var rawLabel: String? = nil
         if let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data {
-            hostName = IntercomProtocol.hostName(fromManufacturerData: mfg)
+            rawLabel = IntercomProtocol.hostName(fromManufacturerData: mfg)
         }
-        if hostName == nil,
+        if rawLabel == nil,
            let local = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
            !local.isEmpty {
-            hostName = IntercomProtocol.sanitizeName(local)
+            rawLabel = local
         }
-        if hostName == nil, let pname = peripheral.name, !pname.isEmpty {
-            hostName = IntercomProtocol.sanitizeName(pname)
+        if rawLabel == nil, let pname = peripheral.name, !pname.isEmpty {
+            rawLabel = pname
         }
-        let displayName = hostName ?? "Nearby"
+        let parsed = IntercomProtocol.parseAdvertisedHost(rawLabel ?? "")
+        let rssi = RSSI.intValue
+        // Update the existing entry (name/code often arrive only in the
+        // scan response, after a first nameless advertisement — v1.2
+        // froze "Infinix…"/"Nearby" forever) and keep ONE button per
+        // session code even if the Bluetooth address rotates.
+        if let idx = foundGroups.firstIndex(where: {
+            $0.id == peripheral.identifier
+                || (!parsed.code.isEmpty && $0.code == parsed.code)
+        }) {
+            if rssi >= foundGroups[idx].rssi - 15 {
+                foundGroups[idx].id = peripheral.identifier
+                foundGroups[idx].peripheral = peripheral
+            }
+            if !parsed.name.isEmpty { foundGroups[idx].name = parsed.name }
+            if !parsed.code.isEmpty { foundGroups[idx].code = parsed.code }
+            foundGroups[idx].rssi = rssi
+            foundGroups[idx].lastSeen = Date()
+            return
+        }
+        let displayName = parsed.name.isEmpty ? "Nearby" : parsed.name
         foundGroups.append(FoundGroup(
-            id: peripheral.identifier, name: displayName, peripheral: peripheral))
-        log("Group found ✓ Tap 'Join \(displayName)'s group' to join.")
+            id: peripheral.identifier, name: displayName, code: parsed.code,
+            rssi: rssi, lastSeen: Date(), peripheral: peripheral))
+        log("Group found ✓ Tap 'Join \(displayName)'s group"
+            + (parsed.code.isEmpty ? "" : " · Code \(parsed.code)") + "' to join.")
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -572,6 +765,7 @@ extension IntercomViewModel: CBCentralManagerDelegate {
 extension IntercomViewModel: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverServices error: Error?) {
+        guard peripheral.identifier == hostPeripheral?.identifier else { return }
         guard error == nil,
               let service = peripheral.services?.first(where: { $0.uuid == serviceUUID })
         else {
@@ -585,6 +779,7 @@ extension IntercomViewModel: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
+        guard peripheral.identifier == hostPeripheral?.identifier else { return }
         guard error == nil, let characteristics = service.characteristics else {
             log("ERROR: Could not check group services. Tap Join Group and try again.")
             leaveGroup(silent: true)
@@ -604,14 +799,53 @@ extension IntercomViewModel: CBPeripheralDelegate {
             leaveGroup(silent: true)
             return
         }
-        log("Group services found ✓ Saying hello to the host…")
+        log("Group services found ✓ Turning on messages…")
         updatePacketSize()
+        // HELLO starts when BOTH notification subscriptions are confirmed
+        // (didUpdateNotificationStateFor). Fallback so a stack that never
+        // confirms cannot hang the join forever.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self, !self.helloStarted,
+                  self.mode == .joining else { return }
+            self.log("WARNING: Message setup is slow. Joining anyway…")
+            self.beginHello()
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral,
+                    didUpdateNotificationStateFor characteristic: CBCharacteristic,
+                    error: Error?) {
+        guard peripheral.identifier == hostPeripheral?.identifier else { return }
+        if let error = error {
+            log("WARNING: Turning on messages hit a problem (\(error.localizedDescription)). Retrying…")
+            peripheral.setNotifyValue(true, for: characteristic)
+            return
+        }
+        if characteristic.uuid == audioUUID {
+            audioSubscribed = characteristic.isNotifying
+        } else if characteristic.uuid == controlUUID {
+            controlSubscribed = characteristic.isNotifying
+        }
+        if audioSubscribed && controlSubscribed {
+            beginHello()
+        }
+    }
+
+    private func beginHello() {
+        guard !helloStarted, mode == .joining || mode == .client else { return }
+        helloStarted = true
+        log("Messages on ✓ Saying hello to the host…")
         startHelloRetries()
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        // Write queue drained; mic packets flow again on the next chunk.
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
+        guard peripheral.identifier == hostPeripheral?.identifier else { return }
         guard error == nil, let data = characteristic.value else { return }
         if characteristic.uuid == audioUUID {
             handleIncomingAudio(data)
@@ -654,12 +888,15 @@ extension IntercomViewModel: CBPeripheralDelegate {
     }
 
     private func handleControlFromHost(_ message: String) {
+        guard mode == .joining || mode == .client else { return }
+        lastHostMessageAt = Date()
         let parts = message.split(separator: "|", omittingEmptySubsequences: false)
             .map(String.init)
         guard let cmd = parts.first else { return }
         switch cmd {
         case IntercomProtocol.msgWelcome:
-            guard parts.count > 1, let id = Int(parts[1]) else {
+            guard parts.count > 1, let id = Int(parts[1]),
+                  id >= 1, id < IntercomProtocol.maxMembers else {
                 log("Warning: bad WELCOME from host.")
                 return
             }
@@ -670,7 +907,11 @@ extension IntercomViewModel: CBPeripheralDelegate {
             joinDeadline?.cancel()
             mode = .client
             let hostName = parts.count > 2 ? parts[2] : "host"
-            log("You joined the group ✓ (host: \(hostName))")
+            if parts.count > 3, IntercomProtocol.isGroupCode(parts[3]) {
+                groupCode = parts[3]
+            }
+            log("You joined the group ✓ (host: \(hostName)"
+                + (groupCode.isEmpty ? "" : ", Code \(groupCode)") + ")")
         case IntercomProtocol.msgRoster:
             guard parts.count > 1 else { return }
             var parsed: [Member] = []
@@ -680,7 +921,7 @@ extension IntercomViewModel: CBPeripheralDelegate {
                     parsed.append(Member(id: id, name: pair[1]))
                 }
             }
-            if !parsed.isEmpty { members = parsed }
+            members = parsed
         case IntercomProtocol.msgSpeaker:
             guard parts.count > 1, let id = Int(parts[1]) else { return }
             speakerId = id
@@ -688,17 +929,28 @@ extension IntercomViewModel: CBPeripheralDelegate {
                 if pttHeld {
                     floorRequested = false
                     startSpeakingLocally()
+                } else {
+                    // Grant arrived after release: give the floor back.
+                    sendControlToHost(IntercomProtocol.msgFloorRel)
                 }
             } else {
                 if iAmSpeaking { stopSpeakingLocally() }
                 if id == IntercomProtocol.noSpeaker {
                     log("Nobody is talking. Hold the button to talk.")
+                    if pttHeld {
+                        floorRequested = true
+                        sendControlToHost(IntercomProtocol.msgFloorReq)
+                        startFloorRetry()
+                    }
                 } else if let member = members.first(where: { $0.id == id }) {
                     log("\(member.name) is talking…")
                 }
             }
+        case IntercomProtocol.msgPong:
+            break // heartbeat reply; liveness updated above
         case IntercomProtocol.msgDenied:
-            floorRequested = false
+            // Keep floorRequested while held: SPEAKER|-1 re-requests.
+            if !pttHeld { floorRequested = false }
             log("Someone else is talking. Wait for them to finish.")
         default:
             break
@@ -720,6 +972,16 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
     func peripheralManager(_ peripheral: CBPeripheralManager,
                            didAdd service: CBService,
                            error: Error?) {
+        if mode != .hosting {
+            // Left before the service landed: do not leave a phantom
+            // service/flag behind for the next Create (v1.2 bug).
+            peripheral.removeAllServices()
+            serviceAdded = false
+            wantAdvertise = false
+            mutableAudioChar = nil
+            mutableControlChar = nil
+            return
+        }
         if let error = error {
             log("ERROR: Could not create group service: \(error.localizedDescription)")
             leaveGroup(silent: true)
@@ -740,7 +1002,7 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
             return
         }
         if mode == .hosting {
-            log("Group created ✓ Now tap Join Group on the other phones.")
+            log("Group created ✓ Code \(groupCode) — now tap Join Group on the other phones.")
         }
     }
 
@@ -752,8 +1014,18 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
         client.central = central
         if characteristic.uuid == audioUUID { client.subscribedAudio = true }
         if characteristic.uuid == controlUUID { client.subscribedControl = true }
+        client.lastSeen = Date()
         hostClients[central.identifier] = client
         updatePacketSize()
+        flushPendingControlNotifies()
+        if characteristic.uuid == controlUUID, client.id > 0 {
+            // Client may have HELLOed before subscribing and missed the
+            // first WELCOME/ROSTER/SPEAKER. Resend all three now.
+            sendControl(IntercomProtocol.msgWelcome + "|\(client.id)|"
+                        + cachedName + "|" + groupCode, to: [central])
+            broadcastRoster()
+            broadcastControl(IntercomProtocol.msgSpeaker + "|\(speakerId)")
+        }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager,
@@ -798,6 +1070,8 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
 
         var client = hostClients[central.identifier] ?? HostClient(central: central)
         client.central = central
+        client.lastSeen = Date()
+        if client.id > 0 { hostClients[central.identifier] = client }
 
         switch cmd {
         case IntercomProtocol.msgHello:
@@ -818,14 +1092,19 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
                 hostClients[central.identifier] = client
             }
             // WELCOME only to this client; roster + speaker to everyone.
-            sendControl(IntercomProtocol.msgWelcome + "|\(client.id)|" + cachedName,
+            sendControl(IntercomProtocol.msgWelcome + "|\(client.id)|"
+                        + cachedName + "|" + groupCode,
                         to: [central])
             broadcastRoster()
             broadcastControl(IntercomProtocol.msgSpeaker + "|\(speakerId)")
             updatePacketSize()
 
+        case IntercomProtocol.msgPing:
+            if client.id > 0 {
+                sendControl(IntercomProtocol.msgPong, to: [central])
+            }
         case IntercomProtocol.msgFloorReq:
-            guard client.id >= 0 else { return } // HELLO first
+            guard client.id > 0 else { return } // HELLO first
             hostClients[central.identifier] = client
             if speakerId == client.id {
                 sendControl(IntercomProtocol.msgSpeaker + "|\(speakerId)", to: [central])
@@ -837,7 +1116,7 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
             }
 
         case IntercomProtocol.msgFloorRel:
-            if client.id >= 0, speakerId == client.id {
+            if client.id > 0, speakerId == client.id {
                 setSpeakerAsHost(IntercomProtocol.noSpeaker)
             }
 
@@ -851,11 +1130,13 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
 
     private func handleAudioFromClient(central: CBCentral, data: Data) {
         guard mode == .hosting,
-              let client = hostClients[central.identifier],
-              client.id >= 0,
+              var client = hostClients[central.identifier],
+              client.id > 0,
               speakerId == client.id,
               let header = IntercomProtocol.parseAudioPacket(data),
               header.senderId == client.id else { return }
+        client.lastSeen = Date()
+        hostClients[central.identifier] = client
         // Play locally and relay to every other subscribed client.
         handleIncomingAudio(data)
         let others = hostClients.values
@@ -927,6 +1208,10 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
         let targets = centrals ?? hostClients.values
             .filter { $0.subscribedControl }.map { $0.central }
         guard !targets.isEmpty else { return }
+        if let smallest = targets.map({ $0.maximumUpdateValueLength }).min(),
+           smallest > 0, data.count > smallest {
+            log("WARNING: A group message (\(data.count) bytes) is larger than this Bluetooth link allows (\(smallest)). Roster may look incomplete.")
+        }
         let ok = peripheralManager.updateValue(
             data, for: characteristic, onSubscribedCentrals: targets)
         if !ok {
@@ -953,7 +1238,14 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
         let targets = centrals ?? hostClients.values
             .filter { $0.subscribedAudio }.map { $0.central }
         guard !targets.isEmpty else { return }
-        _ = peripheralManager.updateValue(
+        let ok = peripheralManager.updateValue(
             data, for: characteristic, onSubscribedCentrals: targets)
+        if !ok {
+            txDropped += 1
+            if !txDropLoggedOnce {
+                txDropLoggedOnce = true
+                log("WARNING: Bluetooth is busy, some voice packets are dropping. Move closer together.")
+            }
+        }
     }
 }

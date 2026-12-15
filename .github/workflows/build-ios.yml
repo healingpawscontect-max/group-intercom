@@ -34,6 +34,14 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Protocol unit tests (shared Android/iOS protocol)
+        run: |
+          swiftc -D DEBUG -o /tmp/protocol-tests \
+            GroupIntercom/GroupIntercom/Protocol.swift \
+            GroupIntercom/GroupIntercom/Adpcm.swift \
+            Tests/main.swift
+          /tmp/protocol-tests
+
       - name: Build (Release, iphoneos, no code signing)
         run: |
           set -o pipefail

@@ -107,6 +107,16 @@ final class AudioIO {
     func deactivateSession() {
         stopMic()
         player.stop()
+        // Reset the jitter counter: player.stop() may never fire the
+        // scheduled-buffer completions, and v1.2 then dropped ALL
+        // incoming audio in every later session (silent forever).
+        playLock.lock()
+        scheduledBuffers = 0
+        playLock.unlock()
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         if engineRunning {
             engine.stop()
             engineRunning = false
@@ -239,7 +249,8 @@ final class AudioIO {
     // MARK: - Engine
 
     private func startEngineIfNeeded() {
-        if !engineRunning {
+        if !engine.isRunning {
+            engineRunning = false
             if player.engine == nil {
                 engine.attach(player)
                 engine.connect(player, to: engine.mainMixerNode, format: playFormat)
@@ -249,6 +260,7 @@ final class AudioIO {
                 try engine.start()
                 engineRunning = true
             } catch {
+                engineRunning = false
                 log("ERROR: Audio engine failed: \(error.localizedDescription)")
             }
         }
@@ -256,14 +268,21 @@ final class AudioIO {
 
     // MARK: - Microphone
 
-    func startMic() {
+    /// Returns false if the mic truly did not start (no input, converter
+    /// failure, engine failure) so the UI never claims "the group can
+    /// hear you" over a dead microphone (v1.2 false positive).
+    @discardableResult
+    func startMic() -> Bool {
         activateSession()
         startEngineIfNeeded()
+        guard engine.isRunning else { return false }
         micLock.lock()
         micSamples.removeAll()
         micLock.unlock()
         if !tapInstalled { installTap() }
+        guard tapInstalled else { return false }
         micOn = true
+        return true
     }
 
     func stopMic() {

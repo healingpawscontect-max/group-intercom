@@ -17,9 +17,11 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     header
+                    banner
                     nameCard
                     actionButtons
-                    if !vm.foundGroups.isEmpty || vm.mode == .scanning {
+                    if (vm.mode == .idle || vm.mode == .scanning)
+                        && (!vm.foundGroups.isEmpty || vm.mode == .scanning) {
                         foundGroupsCard
                     }
                     if vm.inGroup || !vm.members.isEmpty {
@@ -43,12 +45,47 @@ struct ContentView: View {
         VStack(spacing: 4) {
             Text("Group Intercom")
                 .font(.system(size: 30, weight: .bold))
-            Text("Version 1.2 · Bluetooth group walkie-talkie")
+            Text("Version 1.3 · Bluetooth group walkie-talkie")
                 .font(.system(size: 13))
                 .foregroundColor(.gray)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 8)
+    }
+
+    // MARK: - Connection banner
+
+    private var banner: some View {
+        let codePart = vm.groupCode.isEmpty ? "" : " · Group code \(vm.groupCode)"
+        let text: String
+        let color: Color
+        switch vm.mode {
+        case .idle:
+            text = "🔴 NOT CONNECTED — create or join a group"
+            color = Color.white.opacity(0.08)
+        case .scanning:
+            text = "🟡 SCANNING for groups…"
+            color = Color(red: 0.72, green: 0.47, blue: 0.12)
+        case .joining:
+            text = "🟡 CONNECTING…\(codePart)"
+            color = Color(red: 0.72, green: 0.47, blue: 0.12)
+        case .hosting where vm.members.count <= 1:
+            text = "🟡 GROUP CREATED\(codePart)\nWaiting for others to join…"
+            color = Color(red: 0.72, green: 0.47, blue: 0.12)
+        case .hosting, .client:
+            text = "🟢 CONNECTED — \(vm.members.count) members\(codePart)"
+                + "\nVoice sent \(vm.txPackets) · received \(vm.rxPackets) packets"
+                + (vm.txDropped > 0 ? " · dropped \(vm.txDropped)" : "")
+            color = Color(red: 0.15, green: 0.55, blue: 0.28)
+        }
+        return Text(text)
+            .font(.system(size: 16, weight: .bold))
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .padding(.horizontal, 12)
+            .background(color)
+            .cornerRadius(14)
     }
 
     // MARK: - Name
@@ -64,7 +101,7 @@ struct ContentView: View {
                 .padding(12)
                 .background(Color.white.opacity(0.07))
                 .cornerRadius(10)
-                .disabled(vm.inGroup)
+                .disabled(vm.mode != .idle)
                 .autocorrectionDisabled(true)
         }
         .padding(14)
@@ -128,7 +165,8 @@ struct ContentView: View {
             }
             ForEach(vm.foundGroups) { group in
                 Button(action: { vm.join(group) }) {
-                    Text("Join \(group.name)'s group")
+                    Text("Join \(group.name)'s group"
+                         + (group.code.isEmpty ? "" : " · Code \(group.code)"))
                         .font(.system(size: 16, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
@@ -273,6 +311,7 @@ struct ContentView: View {
                     .onChanged { _ in vm.pttPressed() }
                     .onEnded { _ in vm.pttReleased() }
             )
+            .onDisappear { vm.pttReleased() }
             .padding(.vertical, 6)
     }
 

@@ -37,11 +37,14 @@ enum IntercomProtocol {
         return v < 8 ? 8 : v
     }
 
-    /// PCM samples per packet at this MTU, clamped to 2..30 ms of audio.
-    /// (Same formula as Android Protocol.samplesPerPacket.)
+    /// PCM samples per packet at this MTU, at most 30 ms of audio.
+    /// (Same formula as Android Protocol.samplesPerPacket.) The packet
+    /// must never exceed mtu-3 bytes: at MTU 23 that is 20 bytes =
+    /// 7 header + 13 payload = 26 samples. v1.2's 32-sample floor made
+    /// a 23-byte packet that a minimum-MTU link truncates/drops.
     static func samplesPerPacket(mtu: Int) -> Int {
         var samples = maxAudioPayload(mtu: mtu) * 2
-        if samples < 32 { samples = 32 }     // 2 ms floor (tiny MTU fallback)
+        if samples < 16 { samples = 16 }     // 1 ms floor (tiny MTU fallback)
         if samples > 480 { samples = 480 }   // 30 ms ceiling (latency)
         if samples % 2 != 0 { samples -= 1 }
         return samples
@@ -93,19 +96,58 @@ enum IntercomProtocol {
     }
 
     // MARK: - Control messages (UTF-8 text, "|" separated)
-    // Client -> Host:  HELLO|<name> | FLOOR_REQ | FLOOR_REL | BYE
-    // Host -> Clients: WELCOME|<yourId>|<hostName>
+    // Client -> Host:  HELLO|<name> | FLOOR_REQ | FLOOR_REL | BYE | PING
+    // Host -> Clients: WELCOME|<yourId>|<hostName>|<groupCode>
     //                  ROSTER|<id>:<name>,<id>:<name>,...
     //                  SPEAKER|<id>          (-1 = nobody, 0 = host)
     //                  DENIED                (floor busy)
+    //                  PONG                  (heartbeat reply)
+    // v1.3: PING/PONG heartbeat (~3 s) proves the link is alive on both
+    // sides; silence is declared "connection lost" instead of showing a
+    // stale roster. groupCode is a fresh 4-digit code per session shown
+    // on host screen, join button and joined screen. Older peers ignore
+    // PING/PONG and the extra WELCOME field.
     static let msgHello = "HELLO"
     static let msgFloorReq = "FLOOR_REQ"
     static let msgFloorRel = "FLOOR_REL"
     static let msgBye = "BYE"
+    static let msgPing = "PING"
     static let msgWelcome = "WELCOME"
     static let msgRoster = "ROSTER"
     static let msgSpeaker = "SPEAKER"
     static let msgDenied = "DENIED"
+    static let msgPong = "PONG"
+
+    /// Heartbeat cadence and the silence that means "connection lost".
+    static let heartbeatSeconds: TimeInterval = 3
+    static let linkTimeoutSeconds: TimeInterval = 10
+
+    /// True for a 4-digit group session code.
+    static func isGroupCode(_ s: String) -> Bool {
+        s.count == 4 && s.allSatisfy { $0.isNumber && $0.isASCII }
+    }
+
+    /// Parse an advertised host label into (hostName, groupCode).
+    /// Android hosts advertise manufacturer data "1234|Name"; iPhone
+    /// hosts advertise local name "Name #1234". Plain names return "".
+    static func parseAdvertisedHost(_ raw: String) -> (name: String, code: String) {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        if s.count > 5 {
+            let code = String(s.prefix(4))
+            let fifth = s[s.index(s.startIndex, offsetBy: 4)]
+            if fifth == "|", isGroupCode(code) {
+                return (sanitizeName(String(s.dropFirst(5))), code)
+            }
+        }
+        if let hash = s.lastIndex(of: "#"), hash != s.startIndex {
+            let code = String(s[s.index(after: hash)...])
+                .trimmingCharacters(in: .whitespaces)
+            if isGroupCode(code) {
+                return (sanitizeName(String(s[..<hash])), code)
+            }
+        }
+        return (s.isEmpty ? "" : sanitizeName(s), "")
+    }
 
     static func encodeControl(_ msg: String) -> Data {
         Data(msg.utf8)
@@ -137,6 +179,9 @@ enum IntercomProtocol {
     /// truncated to 20 bytes. iOS cannot advertise manufacturer data, so
     /// an iPhone host puts its name in the local-name field instead —
     /// Android's scanner already falls back to the device name.
+    /// Returns the RAW advertised label ("1234|Name" in v1.3, plain name
+    /// before) — feed it to parseAdvertisedHost. Sanitising here would
+    /// strip the "|" and destroy the group code.
     static func hostName(fromManufacturerData data: Data) -> String? {
         let bytes = [UInt8](data)
         guard bytes.count > 2, bytes[0] == 0xFF, bytes[1] == 0xFF else { return nil }
@@ -144,7 +189,7 @@ enum IntercomProtocol {
         guard let name = String(bytes: nameBytes, encoding: .utf8), !name.isEmpty else {
             return nil
         }
-        return sanitizeName(name)
+        return name
     }
 }
 
