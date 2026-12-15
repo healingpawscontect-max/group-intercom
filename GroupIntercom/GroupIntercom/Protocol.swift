@@ -1,0 +1,202 @@
+import Foundation
+
+/// Wire protocol shared with the Android app — identical UUIDs, packet
+/// framing and control messages. Full spec: ../../README.md (Android).
+///
+/// BLE GATT layout:
+///   Service  7c9e0001-3f4a-4b1c-9d2e-5a6b7c8d9e0f
+///   AUDIO    7c9e0002-3f4a-4b1c-9d2e-5a6b7c8d9e0f  (write-no-response + notify)
+///   CONTROL  7c9e0003-3f4a-4b1c-9d2e-5a6b7c8d9e0f  (write + notify)
+///
+/// One phone is HOST (advertiser + GATT server, member id 0). Others are
+/// CLIENTS (scan + connect, ids 1..5 assigned by host). Push-to-talk with
+/// host-arbitrated floor control: only one speaker at a time.
+enum IntercomProtocol {
+    static let serviceUUIDString = "7c9e0001-3f4a-4b1c-9d2e-5a6b7c8d9e0f"
+    static let audioUUIDString = "7c9e0002-3f4a-4b1c-9d2e-5a6b7c8d9e0f"
+    static let controlUUIDString = "7c9e0003-3f4a-4b1c-9d2e-5a6b7c8d9e0f"
+
+    static let sampleRate = 16000
+    static let hostId = 0
+    static let noSpeaker = -1
+    static let maxMembers = 6
+
+    // MARK: - Audio packet framing
+    // [0]    sender id (0 = host, 1.. = clients)
+    // [1..2] sequence number, uint16 big-endian, wraps
+    // [3]    flags: bit0 = first packet of a talk burst
+    // [4..5] ADPCM predictor at packet start, int16 big-endian
+    // [6]    ADPCM step index at packet start (0..88)
+    // [7..]  IMA ADPCM payload, low nibble first, 2 samples per byte
+    static let audioHeaderSize = 7
+    static let flagTalkStart: UInt8 = 0x01
+
+    /// Max ADPCM payload bytes that fit one ATT value at this MTU.
+    static func maxAudioPayload(mtu: Int) -> Int {
+        let v = mtu - 3 - audioHeaderSize
+        return v < 8 ? 8 : v
+    }
+
+    /// PCM samples per packet at this MTU, clamped to 2..30 ms of audio.
+    /// (Same formula as Android Protocol.samplesPerPacket.)
+    static func samplesPerPacket(mtu: Int) -> Int {
+        var samples = maxAudioPayload(mtu: mtu) * 2
+        if samples < 32 { samples = 32 }     // 2 ms floor (tiny MTU fallback)
+        if samples > 480 { samples = 480 }   // 30 ms ceiling (latency)
+        if samples % 2 != 0 { samples -= 1 }
+        return samples
+    }
+
+    static func buildAudioPacket(senderId: Int, seq: Int, talkStart: Bool,
+                                 predictor: Int, index: Int,
+                                 adpcm: [UInt8]) -> Data {
+        var p = Data(capacity: audioHeaderSize + adpcm.count)
+        p.append(UInt8(senderId & 0xFF))
+        p.append(UInt8((seq >> 8) & 0xFF))
+        p.append(UInt8(seq & 0xFF))
+        p.append(talkStart ? flagTalkStart : 0)
+        let pred = UInt16(bitPattern: Int16(clamping: predictor))
+        p.append(UInt8((pred >> 8) & 0xFF))
+        p.append(UInt8(pred & 0xFF))
+        p.append(UInt8(index & 0xFF))
+        p.append(contentsOf: adpcm)
+        return p
+    }
+
+    struct AudioHeader {
+        let senderId: Int
+        let seq: Int
+        let talkStart: Bool
+        let predictor: Int
+        let index: Int
+        let payload: [UInt8]
+    }
+
+    static func parseAudioPacket(_ data: Data) -> AudioHeader? {
+        guard data.count > audioHeaderSize else { return nil }
+        let b = [UInt8](data)
+        let predictor = Int(Int16(bitPattern: (UInt16(b[4]) << 8) | UInt16(b[5])))
+        return AudioHeader(
+            senderId: Int(b[0]),
+            seq: (Int(b[1]) << 8) | Int(b[2]),
+            talkStart: (b[3] & flagTalkStart) != 0,
+            predictor: predictor,
+            index: Int(b[6]),
+            payload: Array(b[audioHeaderSize...])
+        )
+    }
+
+    /// True if seq `a` is newer than `b` (uint16 wrap aware).
+    static func seqNewer(_ a: Int, than b: Int) -> Bool {
+        let diff = (a - b) & 0xFFFF
+        return diff != 0 && diff < 0x8000
+    }
+
+    // MARK: - Control messages (UTF-8 text, "|" separated)
+    // Client -> Host:  HELLO|<name> | FLOOR_REQ | FLOOR_REL | BYE
+    // Host -> Clients: WELCOME|<yourId>|<hostName>
+    //                  ROSTER|<id>:<name>,<id>:<name>,...
+    //                  SPEAKER|<id>          (-1 = nobody, 0 = host)
+    //                  DENIED                (floor busy)
+    static let msgHello = "HELLO"
+    static let msgFloorReq = "FLOOR_REQ"
+    static let msgFloorRel = "FLOOR_REL"
+    static let msgBye = "BYE"
+    static let msgWelcome = "WELCOME"
+    static let msgRoster = "ROSTER"
+    static let msgSpeaker = "SPEAKER"
+    static let msgDenied = "DENIED"
+
+    static func encodeControl(_ msg: String) -> Data {
+        Data(msg.utf8)
+    }
+
+    static func decodeControl(_ data: Data) -> String {
+        (String(data: data, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Names travel inside ROSTER, so strip separators and cap length.
+    /// (Same rule as Android: max 16 chars, | : , and control chars removed.)
+    static func sanitizeName(_ name: String?) -> String {
+        guard let name = name else { return "Member" }
+        var out = ""
+        for scalar in name.unicodeScalars {
+            if out.count >= 16 { break }
+            let c = Character(scalar)
+            if c == "|" || c == ":" || c == "," { continue }
+            if scalar.value < 0x20 { continue }
+            out.append(c)
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? "Member" : trimmed
+    }
+
+    /// Host name inside Android advertising manufacturer data: company id
+    /// 0xFFFF (little-endian on air: FF FF) followed by UTF-8 name bytes,
+    /// truncated to 20 bytes. iOS cannot advertise manufacturer data, so
+    /// an iPhone host puts its name in the local-name field instead —
+    /// Android's scanner already falls back to the device name.
+    static func hostName(fromManufacturerData data: Data) -> String? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 2, bytes[0] == 0xFF, bytes[1] == 0xFF else { return nil }
+        let nameBytes = Array(bytes[2...])
+        guard let name = String(bytes: nameBytes, encoding: .utf8), !name.isEmpty else {
+            return nil
+        }
+        return sanitizeName(name)
+    }
+}
+
+#if DEBUG
+/// Tiny self-test, run once at launch in Debug builds. Mirrors the
+/// Android host-side test (ADPCM roundtrip + framing + name rules).
+enum ProtocolSelfTest {
+    static func run() -> String {
+        // ADPCM roundtrip on a 440 Hz sine, one packet dropped mid-stream.
+        var encoder = Adpcm()
+        var decoder = Adpcm()
+        let packetSamples = 480
+        var totalError = 0.0
+        var totalSignal = 0.0
+        var phase = 0.0
+        for packet in 0..<20 {
+            var pcm: [Int16] = []
+            for _ in 0..<packetSamples {
+                let v = sin(phase) * 12000.0
+                pcm.append(Int16(v))
+                phase += 2.0 * Double.pi * 440.0 / 16000.0
+            }
+            let snapPredictor = encoder.predictor
+            let snapIndex = encoder.index
+            let encoded = encoder.encodeBlock(pcm)
+            if packet == 10 { continue } // dropped packet
+            decoder.setState(predictor: snapPredictor, index: snapIndex)
+            let decoded = decoder.decodeBlock(encoded)
+            for i in 0..<min(pcm.count, decoded.count) {
+                let err = Double(pcm[i]) - Double(decoded[i])
+                totalError += err * err
+                totalSignal += Double(pcm[i]) * Double(pcm[i])
+            }
+        }
+        let snr = totalError > 0 ? 10.0 * log10(totalSignal / totalError) : 99.0
+
+        // Packet framing roundtrip.
+        let pkt = IntercomProtocol.buildAudioPacket(
+            senderId: 3, seq: 65535, talkStart: true,
+            predictor: -1234, index: 42, adpcm: [0x21, 0x43])
+        let parsed = IntercomProtocol.parseAudioPacket(pkt)
+        let framingOK = parsed?.senderId == 3 && parsed?.seq == 65535
+            && parsed?.talkStart == true && parsed?.predictor == -1234
+            && parsed?.index == 42 && parsed?.payload == [0x21, 0x43]
+
+        let seqOK = IntercomProtocol.seqNewer(0, than: 65535)
+            && !IntercomProtocol.seqNewer(65535, than: 0)
+        let nameOK = IntercomProtocol.sanitizeName("Ta|l:ha,") == "Talha"
+            && IntercomProtocol.sanitizeName("") == "Member"
+
+        let ok = snr > 25.0 && framingOK && seqOK && nameOK
+        return "Self-test \(ok ? "PASS" : "FAIL") (ADPCM SNR \(String(format: "%.1f", snr)) dB)"
+    }
+}
+#endif

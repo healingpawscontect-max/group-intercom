@@ -1,0 +1,80 @@
+# Group Intercom — iOS build (unsigned IPA)
+#
+# IMPORTANT: GitHub only runs workflows that live at the REPO ROOT in
+# .github/workflows/. So when you create the GitHub repo, push the CONTENTS
+# of the ios/ folder as the repo root — not the ios/ folder itself.
+# Correct repo root looks like:
+#   .github/workflows/build-ios.yml
+#   GroupIntercom/GroupIntercom.xcodeproj
+#   GroupIntercom/GroupIntercom/*.swift
+#   README-IOS.md
+#
+# The IPA produced here is UNSIGNED. It does not install directly on an
+# iPhone. Install it with AltStore/SideStore (free Apple ID, 7-day refresh)
+# or sign it with a paid Apple Developer account. See README-IOS.md.
+
+name: Build iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    name: Build GroupIntercom
+    runs-on: macos-14
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build (Release, iphoneos, no code signing)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project GroupIntercom/GroupIntercom.xcodeproj \
+            -scheme GroupIntercom \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/GroupIntercom.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: $APP_PATH not found. Build products were:"
+            find build -name "*.app" -maxdepth 6 || true
+            exit 1
+          fi
+          rm -rf Payload GroupIntercom-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r GroupIntercom-unsigned.ipa Payload
+          ls -lh GroupIntercom-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GroupIntercom-unsigned-ipa
+          path: GroupIntercom-unsigned.ipa
+          if-no-files-found: error
+
+      # If the build fails, the full xcodebuild log is uploaded so the
+      # compile error can be read and fixed without a Mac.
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: warn
