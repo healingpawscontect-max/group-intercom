@@ -8,9 +8,9 @@ enum AudioRouteKind: Equatable {
 
     var label: String {
         switch self {
-        case .earbuds: return "🎧 Earbuds"
-        case .wired: return "🎧 Wired headset"
-        case .phone: return "📱 Phone speaker"
+        case .earbuds: return "Earbuds"
+        case .wired: return "Wired headset"
+        case .phone: return "Phone speaker"
         }
     }
 }

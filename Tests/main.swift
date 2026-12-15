@@ -23,13 +23,13 @@ for mtu in [23, 100, 185, 247, 512] {
 check("samplesPerPacket(23)==26", IntercomProtocol.samplesPerPacket(mtu: 23) == 26)
 check("samplesPerPacket(185)==320", IntercomProtocol.samplesPerPacket(mtu: 185) == 320)
 check("samplesPerPacket(247)==320", IntercomProtocol.samplesPerPacket(mtu: 247) == 320)
-check("v1.5 audio constants", IntercomProtocol.sampleRate == 8000
+check("v1.6 audio constants (same as 1.5)", IntercomProtocol.sampleRate == 8000
       && IntercomProtocol.frameSamples == 320
       && IntercomProtocol.frameMs == 40
       && IntercomProtocol.jitterMinFrames == 2
       && IntercomProtocol.jitterStartFrames == 3
       && IntercomProtocol.jitterMaxFrames == 8
-      && IntercomProtocol.appVersion == "1.5")
+      && IntercomProtocol.appVersion == "1.6")
 
 // Header roundtrip incl. sequence wrap.
 let pkt = IntercomProtocol.buildAudioPacket(

@@ -25,6 +25,21 @@ enum GroupMode: Equatable {
     case client
 }
 
+/// Talk mode (v1.6): Call = mic open, voice activity (VAD) asks for
+/// the floor automatically; Push to Talk = hold the button (or latch).
+/// Both use the same host-arbitrated floor: one speaker at a time.
+enum TalkMode: Equatable {
+    case call
+    case ptt
+
+    var label: String {
+        switch self {
+        case .call: return "Call"
+        case .ptt: return "Push to Talk"
+        }
+    }
+}
+
 /// All app state + BLE host/client logic. Mirrors the Android app:
 /// host advertises + GATT server + floor arbitration + audio relay;
 /// clients scan, connect, HELLO, request the floor to talk.
@@ -60,6 +75,34 @@ final class IntercomViewModel: NSObject, ObservableObject {
     @Published private(set) var latchLocked = false
     @Published private(set) var micMuted = false
     @Published private(set) var txStartedAt: Date? = nil
+    // v1.6 Call Mode + honest status-card values
+    @Published private(set) var talkMode: TalkMode = .call
+    @Published private(set) var waitHint: String? = nil
+    @Published private(set) var micLevel: Double = 0
+    @Published private(set) var connectedSince: Date? = nil
+    @Published private(set) var lastRSSI: Int? = nil
+
+    /// Real signal wording for the status card. Clients get RSSI from
+    /// the host link; a host has no RSSI API for its centrals, so it
+    /// honestly shows Waiting/Connected instead of a made-up strength.
+    var signalLabel: String {
+        switch mode {
+        case .hosting:
+            return members.count > 1 ? "Connected" : "Waiting"
+        case .client:
+            guard let rssi = lastRSSI else { return "Connected" }
+            if rssi >= -60 { return "Strong" }
+            if rssi >= -75 { return "Good" }
+            return "Weak"
+        case .scanning:
+            return "Scanning"
+        case .joining:
+            return "Connecting"
+        case .idle:
+            return bluetoothStateText == "ON" ? "BT on"
+                : bluetoothStateText == "OFF" ? "BT off" : "Bluetooth"
+        }
+    }
 
     var inGroup: Bool { mode == .hosting || mode == .client }
     var someoneElseTalking: Bool {
@@ -90,6 +133,14 @@ final class IntercomViewModel: NSObject, ObservableObject {
     private var lastHostMessageAt: Date?
     private var heartbeatTimer: Timer?
     private var floorRetryTimer: Timer?
+    // v1.6 Call Mode VAD state (main queue only, like the rest)
+    private var callCaptureActive = false
+    private var callWantFloor = false
+    private var preRoll: [[Int16]] = []
+    private var voiceRun = 0
+    private var lastVoiceAt = Date.distantPast
+    private var lastRemoteEndAt = Date.distantPast
+    private var noiseFloor: Double = 250
     private var rxLoggedOnce = false
     private var txDropLoggedOnce = false
     private var peerVersionWarned = false
@@ -142,7 +193,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
         }
         audio.onMicChunk = { [weak self] samples in
             // Encode + send on the main queue (BLE managers live there).
-            DispatchQueue.main.async { self?.sendMicChunk(samples) }
+            DispatchQueue.main.async { self?.handleMicChunk(samples) }
         }
         routeKind = audio.currentRoute
 
@@ -202,6 +253,10 @@ final class IntercomViewModel: NSObject, ObservableObject {
         lines.append(audio.earbudsDetected
             ? "✓ Bluetooth earbuds/headset: detected"
             : "• Bluetooth earbuds/headset: not detected (phone mic + speaker will be used)")
+        lines.append("• Talk mode: \(talkMode.label)"
+            + (talkMode == .call
+               ? " (mic opens in a group, just talk)"
+               : " (hold the button to talk)"))
         lines.append("• Audio route now: \(audio.detectRoute().label) (\(audio.routeMode.label))")
         lines.append(audio.outputVolumePercent > 0
             ? "✓ Volume \(audio.outputVolumePercent)%"
@@ -263,7 +318,10 @@ final class IntercomViewModel: NSObject, ObservableObject {
         members = [Member(id: 0, name: cachedName)]
         hostClients = [:]
         pendingControlNotifies = []
+        connectedSince = Date()
+        lastRSSI = nil
         audio.activateSession()
+        startCallCapture()
         updatePacketSize()
         startHeartbeat()
 
@@ -387,6 +445,8 @@ final class IntercomViewModel: NSObject, ObservableObject {
         audio.resetAudioStats()
         rxLoggedOnce = false; txDropLoggedOnce = false
         groupCode = group.code
+        connectedSince = nil
+        lastRSSI = nil
         foundGroups = []
         audioCharacteristic = nil
         controlCharacteristic = nil
@@ -418,6 +478,14 @@ final class IntercomViewModel: NSObject, ObservableObject {
     func leaveGroup(silent: Bool = false) {
         latchLocked = false
         micMuted = false
+        callCaptureActive = false
+        callWantFloor = false
+        preRoll = []
+        voiceRun = 0
+        waitHint = nil
+        micLevel = 0
+        connectedSince = nil
+        lastRSSI = nil
         stopSpeakingLocally()
         pttHeld = false
         floorRequested = false
@@ -493,6 +561,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
         ) { [weak self] _ in
             guard let self = self else { return }
             if self.mode == .client {
+                self.hostPeripheral?.readRSSI()
                 self.sendControlToHost(IntercomProtocol.msgPing)
                 if let last = self.lastHostMessageAt,
                    Date().timeIntervalSince(last) > IntercomProtocol.linkTimeoutSeconds {
@@ -516,6 +585,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
     // MARK: - Push to talk
 
     func pttPressed() {
+        guard talkMode == .ptt else { return }
         guard !pttHeld else { return }
         pttHeld = true
         if micMuted {
@@ -550,10 +620,13 @@ final class IntercomViewModel: NSObject, ObservableObject {
 
     private func startFloorRetry() {
         floorRetryTimer?.invalidate()
-        floorRetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) {
+        let interval: TimeInterval = talkMode == .call ? 0.8 : 1.5
+        floorRetryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) {
             [weak self] timer in
-            guard let self = self, self.mode == .client, self.pttHeld,
-                  self.floorRequested, !self.iAmSpeaking else {
+            guard let self = self, self.mode == .client,
+                  self.pttHeld || self.callWantFloor,
+                  self.floorRequested, !self.iAmSpeaking,
+                  self.speakerId == IntercomProtocol.noSpeaker else {
                 timer.invalidate()
                 return
             }
@@ -596,10 +669,11 @@ final class IntercomViewModel: NSObject, ObservableObject {
     /// Hands-free latch: on = same as holding PTT (reuses pttPressed),
     /// off = same as releasing it (reuses pttReleased).
     func toggleLatch() {
+        guard talkMode == .ptt else { return }
         if latchLocked {
             latchLocked = false
             pttReleased()
-            log("Latch off. TX closed.")
+            log("Latch off.")
             return
         }
         if micMuted {
@@ -615,22 +689,228 @@ final class IntercomViewModel: NSObject, ObservableObject {
         latchLocked = true
         pttPressed()
         if iAmSpeaking || floorRequested {
-            log("Latch locked — hands-free TX. Tap Latch again to stop.")
+            log("Latch locked — hands-free. Tap Latch again to stop.")
         }
     }
 
-    /// Mic mute: muting mid-talk ends TX (and clears the latch) through
-    /// the normal pttReleased path, so the floor is freed properly.
+    /// Mic mute (both modes): muting mid-talk releases the floor
+    /// cleanly and, in Call mode, closes the open mic capture too.
+    /// Unmuting in Call mode reopens the mic so VAD works again.
     func toggleMicMute() {
         if micMuted {
             micMuted = false
-            log("Mic live. Hold the button to talk.")
+            if talkMode == .call && inGroup {
+                startCallCapture()
+                log("Mic live — Call mode, just talk.")
+            } else {
+                log("Mic live. Hold the button to talk.")
+            }
             return
         }
         micMuted = true
         latchLocked = false
-        pttReleased()
+        releaseFloorNow()
+        stopCallCapture()
         log("Mic muted — unmute to talk")
+    }
+
+    // MARK: - Call Mode (v1.6)
+
+    /// Switch Call <-> Push to Talk. The floor is always released
+    /// cleanly first, so a switch can never leave the group stuck
+    /// on this phone or the mic open in PTT mode.
+    func setTalkMode(_ newMode: TalkMode) {
+        guard newMode != talkMode else { return }
+        latchLocked = false
+        releaseFloorNow()
+        talkMode = newMode
+        if newMode == .call {
+            if inGroup && !micMuted {
+                startCallCapture()
+                log("Call mode: mic is open — just talk. One person at a time.")
+            } else {
+                log("Call mode selected. Create or join a group, then just talk.")
+            }
+        } else {
+            stopCallCapture()
+            log("Push to Talk mode: hold the button to talk.")
+        }
+    }
+
+    /// Stop talking and give the floor back, whichever role/mode.
+    /// Also cancels a pending floor request (a late grant is handed
+    /// straight back by the SPEAKER handler).
+    private func releaseFloorNow() {
+        let wasRequested = floorRequested
+        let wasHeld = pttHeld
+        pttHeld = false
+        callWantFloor = false
+        floorRequested = false
+        preRoll = []
+        voiceRun = 0
+        waitHint = nil
+        floorRetryTimer?.invalidate()
+        floorRetryTimer = nil
+        if iAmSpeaking {
+            stopSpeakingLocally()
+        }
+        if mode == .hosting, speakerId == IntercomProtocol.hostId {
+            setSpeakerAsHost(IntercomProtocol.noSpeaker)
+        } else if mode == .client,
+                  speakerId == myId || wasRequested || wasHeld {
+            sendControlToHost(IntercomProtocol.msgFloorRel)
+        }
+    }
+
+    /// Open the mic for VAD listening (Call mode, in a group, unmuted).
+    /// Capture runs whether or not we hold the floor; chunks are only
+    /// SENT while we hold it (see handleMicChunk), so nobody hears
+    /// this phone while someone else is talking.
+    private func startCallCapture() {
+        guard talkMode == .call, inGroup, !micMuted else { return }
+        if audio.startMic() {
+            callCaptureActive = true
+        } else {
+            callCaptureActive = false
+            log("ERROR: Microphone did not start for Call mode. Check the microphone permission (Run Check).")
+        }
+    }
+
+    private func stopCallCapture() {
+        callCaptureActive = false
+        micLevel = 0
+        if !iAmSpeaking {
+            audio.stopMic()
+        }
+    }
+
+    /// Ask for the floor because VAD heard speech. Never asks while
+    /// someone else holds the floor (echo + fairness): the caller
+    /// shows "Wait — X is talking" instead; the mic-chunk VAD then
+    /// retries once the floor frees and the echo guard has passed.
+    private func requestCallFloor() {
+        guard talkMode == .call, inGroup, !micMuted, !iAmSpeaking else { return }
+        if mode == .hosting {
+            guard members.count > 1 else { return } // nobody to hear yet
+            if speakerId == IntercomProtocol.noSpeaker {
+                setSpeakerAsHost(IntercomProtocol.hostId)
+                startSpeakingLocally()
+            }
+        } else if mode == .client {
+            if speakerId == myId {
+                startSpeakingLocally()
+            } else if speakerId == IntercomProtocol.noSpeaker, !floorRequested {
+                floorRequested = true
+                sendControlToHost(IntercomProtocol.msgFloorReq)
+                startFloorRetry()
+            }
+        }
+    }
+
+    /// RMS level of one 40 ms chunk (Int16 scale).
+    private func chunkLevel(_ samples: [Int16]) -> Double {
+        guard !samples.isEmpty else { return 0 }
+        var sum = 0.0
+        for sample in samples {
+            let v = Double(sample)
+            sum += v * v
+        }
+        return (sum / Double(samples.count)).squareRoot()
+    }
+
+    /// Every captured chunk lands here (main queue). PTT: send only
+    /// while speaking, as before. Call: VAD decides — speech above an
+    /// adaptive threshold requests the floor, a ~200 ms pre-roll ring
+    /// keeps the first syllable, and 700 ms of silence (hangover)
+    /// releases the floor so replies are not clipped.
+    private func handleMicChunk(_ samples: [Int16]) {
+        let now = Date()
+        if talkMode == .call {
+            let level = chunkLevel(samples)
+            let shownLevel = min(1.0, level / 9000.0)
+            if abs(shownLevel - micLevel) > 0.03 {
+                micLevel = shownLevel
+            }
+            let threshold = max(550.0, noiseFloor * 3.5)
+            if level < 400 {
+                noiseFloor = min(1200, max(80, noiseFloor * 0.95 + level * 0.05))
+            }
+            if iAmSpeaking {
+                if level > threshold {
+                    lastVoiceAt = now
+                } else if now.timeIntervalSince(lastVoiceAt) > 0.7,
+                          !pttHeld, !latchLocked {
+                    releaseFloorNow() // hangover over: floor is free
+                    return
+                }
+                sendChunkNow(samples)
+                return
+            }
+            guard inGroup, !micMuted else { return }
+            if someoneElseTalking {
+                // Echo guard: never buffer or request over the other
+                // speaker — our mic is hearing their voice right now.
+                // Only a clearly louder voice than the speaker output
+                // counts as "I want to talk" for the Wait hint.
+                preRoll = []
+                if level > max(1400.0, threshold * 2.2) {
+                    lastVoiceAt = now
+                    voiceRun += 1
+                    if voiceRun >= 2 {
+                        callWantFloor = true
+                        let name = members.first { $0.id == speakerId }?.name
+                            ?? "Someone"
+                        waitHint = "Wait — \(name) is talking"
+                    }
+                } else {
+                    voiceRun = 0
+                    if now.timeIntervalSince(lastVoiceAt) > 1.0 {
+                        waitHint = nil
+                        callWantFloor = false
+                    }
+                }
+                return
+            }
+            // Floor free (or grant pending): keep the last ~200 ms so
+            // the start of the sentence is not lost while the floor
+            // request crosses the BLE link.
+            preRoll.append(samples)
+            if preRoll.count > 5 {
+                preRoll.removeFirst(preRoll.count - 5)
+            }
+            if level > threshold {
+                lastVoiceAt = now
+                voiceRun += 1
+                if voiceRun >= 2 {
+                    callWantFloor = true
+                    waitHint = nil
+                    // Short echo guard after the other person stops:
+                    // their last words may still be playing here.
+                    if now.timeIntervalSince(lastRemoteEndAt) > 0.35 {
+                        requestCallFloor()
+                    }
+                }
+            } else {
+                voiceRun = 0
+                if callWantFloor,
+                   now.timeIntervalSince(lastVoiceAt) > 0.7 {
+                    // Went quiet before the grant arrived: give up so
+                    // a late grant is handed straight back.
+                    callWantFloor = false
+                    floorRequested = false
+                    waitHint = nil
+                    floorRetryTimer?.invalidate()
+                    floorRetryTimer = nil
+                } else if waitHint != nil,
+                          now.timeIntervalSince(lastVoiceAt) > 1.0 {
+                    waitHint = nil
+                }
+            }
+            return
+        }
+        if iAmSpeaking {
+            sendChunkNow(samples)
+        }
     }
 
     private func startSpeakingLocally() {
@@ -638,8 +918,11 @@ final class IntercomViewModel: NSObject, ObservableObject {
         encoder.reset()
         firstPacketOfBurst = true
         updatePacketSize()
-        guard audio.startMic() else {
-            log("ERROR: Microphone did not start. Check the microphone permission (Run Check), then try again.")
+        // Call mode capture is already running for VAD; restarting it
+        // would drop the pre-roll and re-activate the session per burst.
+        if !callCaptureActive {
+            guard audio.startMic() else {
+                log("ERROR: Microphone did not start. Check the microphone permission (Run Check), then try again.")
             if mode == .hosting, speakerId == IntercomProtocol.hostId {
                 setSpeakerAsHost(IntercomProtocol.noSpeaker)
             } else if mode == .client {
@@ -647,19 +930,36 @@ final class IntercomViewModel: NSObject, ObservableObject {
                 sendControlToHost(IntercomProtocol.msgFloorRel)
             }
             return
+            }
         }
         iAmSpeaking = true
         txStartedAt = Date()
-        if members.count <= 1 {
-            log("You are talking, but nobody else has joined yet.")
-        } else {
-            log("You are talking — the group can hear you.")
+        lastVoiceAt = Date()
+        // Flush the ~200 ms pre-roll first so the sentence start is
+        // heard, then live chunks follow through handleMicChunk.
+        if talkMode == .call, !preRoll.isEmpty {
+            let buffered = preRoll
+            preRoll = []
+            for chunk in buffered {
+                sendChunkNow(chunk)
+            }
+        }
+        if talkMode == .ptt {
+            if members.count <= 1 {
+                log("You are talking, but nobody else has joined yet.")
+            } else {
+                log("You are talking — the group can hear you.")
+            }
         }
     }
 
     private func stopSpeakingLocally() {
         if iAmSpeaking {
-            audio.stopMic()
+            // Call mode keeps capture running for VAD; only the
+            // sending stops. PTT closes the mic as before.
+            if !callCaptureActive {
+                audio.stopMic()
+            }
             iAmSpeaking = false
         }
         txStartedAt = nil
@@ -692,7 +992,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func sendMicChunk(_ samples: [Int16]) {
+    private func sendChunkNow(_ samples: [Int16]) {
         guard iAmSpeaking, myId >= 0 else { return }
         let snapPredictor = encoder.predictor
         let snapIndex = encoder.index
@@ -950,6 +1250,13 @@ extension IntercomViewModel: CBPeripheralDelegate {
         startHelloRetries()
     }
 
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber,
+                    error: Error?) {
+        guard peripheral.identifier == hostPeripheral?.identifier,
+              error == nil else { return }
+        lastRSSI = RSSI.intValue
+    }
+
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         // Write queue drained; mic packets flow again on the next chunk.
     }
@@ -1029,6 +1336,8 @@ extension IntercomViewModel: CBPeripheralDelegate {
                                 "The host phone")
             }
             updatePacketSize()
+            if connectedSince == nil { connectedSince = Date() }
+            startCallCapture()
             log("You joined the group ✓ (host: \(hostName)"
                 + (groupCode.isEmpty ? "" : ", Code \(groupCode)")
                 + ", MTU \(mtuValue))")
@@ -1048,13 +1357,15 @@ extension IntercomViewModel: CBPeripheralDelegate {
                speakerId != IntercomProtocol.noSpeaker, speakerId != myId {
                 audio.notifyBurstEnd()
                 logAudioStats("after talk")
+                lastRemoteEndAt = Date() // Call mode echo guard
             } else if id != IntercomProtocol.noSpeaker, id != myId {
                 audio.notifyBurstStart()
             }
             speakerId = id
             if id == myId {
-                if pttHeld {
+                if pttHeld || callWantFloor {
                     floorRequested = false
+                    waitHint = nil
                     startSpeakingLocally()
                 } else {
                     // Grant arrived after release: give the floor back.
@@ -1063,22 +1374,50 @@ extension IntercomViewModel: CBPeripheralDelegate {
             } else {
                 if iAmSpeaking { stopSpeakingLocally() }
                 if id == IntercomProtocol.noSpeaker {
-                    log("Nobody is talking. Hold the button to talk.")
+                    let stillTalking = Date().timeIntervalSince(lastVoiceAt) < 0.8
                     if pttHeld {
                         floorRequested = true
+                        waitHint = nil
                         sendControlToHost(IntercomProtocol.msgFloorReq)
                         startFloorRetry()
+                    } else if callWantFloor && stillTalking {
+                        // Call mode retry: still speaking when the
+                        // floor freed. handleMicChunk re-requests
+                        // after the 350 ms echo guard, so the other
+                        // speaker's tail is not sent back to them.
+                        waitHint = nil
+                    } else {
+                        callWantFloor = false
+                        waitHint = nil
+                        if talkMode == .ptt {
+                            log("Nobody is talking. Hold the button to talk.")
+                        }
                     }
-                } else if let member = members.first(where: { $0.id == id }) {
-                    log("\(member.name) is talking…")
+                } else {
+                    floorRequested = false
+                    if let member = members.first(where: { $0.id == id }) {
+                        if talkMode == .ptt {
+                            log("\(member.name) is talking…")
+                        }
+                        if callWantFloor {
+                            waitHint = "Wait — \(member.name) is talking"
+                        }
+                    }
                 }
             }
         case IntercomProtocol.msgPong:
             break // heartbeat reply; liveness updated above
         case IntercomProtocol.msgDenied:
-            // Keep floorRequested while held: SPEAKER|-1 re-requests.
-            if !pttHeld { floorRequested = false }
-            log("Someone else is talking. Wait for them to finish.")
+            // SPEAKER|-1 re-requests if still held / still talking.
+            floorRequested = false
+            floorRetryTimer?.invalidate()
+            floorRetryTimer = nil
+            if talkMode == .call, callWantFloor,
+               let member = members.first(where: { $0.id == speakerId }) {
+                waitHint = "Wait — \(member.name) is talking"
+            } else if talkMode == .ptt {
+                log("Someone else is talking. Wait for them to finish.")
+            }
         default:
             break
         }
@@ -1299,11 +1638,17 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
            speakerId != IntercomProtocol.hostId {
             audio.notifyBurstEnd()
             logAudioStats("after talk")
+            lastRemoteEndAt = Date() // Call mode echo guard
         } else if id != IntercomProtocol.noSpeaker,
                   id != IntercomProtocol.hostId {
             audio.notifyBurstStart()
         }
         speakerId = id
+        if id != IntercomProtocol.noSpeaker,
+           id != IntercomProtocol.hostId, callWantFloor,
+           let member = members.first(where: { $0.id == id }) {
+            waitHint = "Wait — \(member.name) is talking"
+        }
         broadcastControl(IntercomProtocol.msgSpeaker + "|\(id)")
         burstDeadline?.cancel()
         if id != IntercomProtocol.noSpeaker {

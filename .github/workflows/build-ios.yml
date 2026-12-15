@@ -82,15 +82,15 @@ jobs:
 
       # Publish the IPA as a public release asset so it can be downloaded
       # without a GitHub login (artifacts require auth).
-      - name: Publish IPA to release v1.5
+      - name: Publish IPA to release v1.6
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.5 GroupIntercom-unsigned.ipa \
-            --title "Group Intercom iOS v1.5 (unsigned IPA)" \
-            --notes "Unsigned IPA. Install via AltStore with your free Apple ID (7-day refresh). Version 1.5: voice-chopping fix (8 kHz/32 kbps, 40 ms frames, adaptive jitter buffer, drop counters, version check - both phones must run 1.5). Includes 1.4 tactical UI and 1.3 connection fixes." \
-            || gh release upload v1.5 GroupIntercom-unsigned.ipa --clobber
+          gh release create v1.6 GroupIntercom-unsigned.ipa \
+            --title "Group Intercom iOS v1.6 (unsigned IPA)" \
+            --notes "Unsigned IPA. Install via AltStore with your free Apple ID (7-day refresh). Version 1.6: sage redesign + Call Mode (mic open, voice detection, one speaker at a time) alongside Push to Talk. Keeps the 1.5 voice fix (8 kHz/32 kbps, adaptive jitter buffer). Install 1.6 on BOTH phones." \
+            || gh release upload v1.6 GroupIntercom-unsigned.ipa --clobber
 
       # If the build fails, the full xcodebuild log is uploaded so the
       # compile error can be read and fixed without a Mac.

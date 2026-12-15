@@ -19,7 +19,7 @@ enum IntercomProtocol {
     /// App version carried in HELLO/WELCOME (v1.5+). Peers on another
     /// version decode audio at the wrong rate, so a mismatch must be
     /// warned about loudly instead of sounding broken.
-    static let appVersion = "1.5"
+    static let appVersion = "1.6"
 
     // v1.5 audio: 8 kHz IMA ADPCM = 32 kbps in 40 ms frames.
     // v1.4 used 16 kHz/64 kbps with MTU-sized frames: at iPhone MTU 185
@@ -131,8 +131,12 @@ enum IntercomProtocol {
     // on host screen, join button and joined screen. Older peers ignore
     // PING/PONG and the extra WELCOME field.
     // v1.5: HELLO/WELCOME carry the app version as a trailing field;
-    // a missing/different version means the peer still speaks 16 kHz
-    // audio and both sides warn "install 1.5 on the other phone".
+    // a missing/different version means the peer is on another
+    // release and both sides warn "install 1.6 on the other phone".
+    // v1.6: same 8 kHz audio + floor protocol, adds Call Mode (VAD)
+    // and the sage redesign. No wire change, so a 1.5 peer would
+    // still decode audio, but the version warning stays loud so
+    // both phones move to 1.6 together.
     static let msgHello = "HELLO"
     static let msgFloorReq = "FLOOR_REQ"
     static let msgFloorRel = "FLOOR_REL"
