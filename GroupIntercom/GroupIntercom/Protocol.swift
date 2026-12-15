@@ -16,7 +16,28 @@ enum IntercomProtocol {
     static let audioUUIDString = "7c9e0002-3f4a-4b1c-9d2e-5a6b7c8d9e0f"
     static let controlUUIDString = "7c9e0003-3f4a-4b1c-9d2e-5a6b7c8d9e0f"
 
-    static let sampleRate = 16000
+    /// App version carried in HELLO/WELCOME (v1.5+). Peers on another
+    /// version decode audio at the wrong rate, so a mismatch must be
+    /// warned about loudly instead of sounding broken.
+    static let appVersion = "1.5"
+
+    // v1.5 audio: 8 kHz IMA ADPCM = 32 kbps in 40 ms frames.
+    // v1.4 used 16 kHz/64 kbps with MTU-sized frames: at iPhone MTU 185
+    // that was ~46 packets/sec, more than a 30 ms BLE connection event
+    // can carry one notification at a time (~33/sec), so ~27% of the
+    // voice dropped and chopped on BOTH directions even side by side.
+    // 40 ms frames = 25 packets/sec (75% of that capacity, real
+    // headroom); a 30 ms frame would be 33/sec = 100% with zero
+    // headroom, and 20 ms would be 50/sec. See test/audio_simulation.py.
+    static let sampleRate = 8000
+    static let frameSamples = 320   // 40 ms at 8 kHz
+    static let frameMs = 40
+    // Adaptive jitter buffer (frames): start 3 (120 ms), shrink to 2
+    // (80 ms) when the link is clean, grow to 8 (320 ms) only while
+    // packets arrive late or drop. Realtime first, smoothness second.
+    static let jitterMinFrames = 2
+    static let jitterStartFrames = 3
+    static let jitterMaxFrames = 8
     static let hostId = 0
     static let noSpeaker = -1
     static let maxMembers = 6
@@ -37,15 +58,17 @@ enum IntercomProtocol {
         return v < 8 ? 8 : v
     }
 
-    /// PCM samples per packet at this MTU, at most 30 ms of audio.
-    /// (Same formula as Android Protocol.samplesPerPacket.) The packet
-    /// must never exceed mtu-3 bytes: at MTU 23 that is 20 bytes =
-    /// 7 header + 13 payload = 26 samples. v1.2's 32-sample floor made
-    /// a 23-byte packet that a minimum-MTU link truncates/drops.
+    /// PCM samples per packet at this MTU: one 40 ms frame (320
+    /// samples, 167-byte packet) whenever it fits, smaller frames on a
+    /// small-MTU link. (Same formula as Android.) The packet must
+    /// never exceed mtu-3 bytes: at MTU 23 that is 20 bytes = 7 header
+    /// + 13 payload = 26 samples. A 23-byte MTU cannot carry realtime
+    /// voice at any frame size; there the sender drops oldest and the
+    /// receiver conceals gaps, so some voice still gets through
+    /// instead of silence, and STATUS shows the MTU.
     static func samplesPerPacket(mtu: Int) -> Int {
         var samples = maxAudioPayload(mtu: mtu) * 2
-        if samples < 16 { samples = 16 }     // 1 ms floor (tiny MTU fallback)
-        if samples > 480 { samples = 480 }   // 30 ms ceiling (latency)
+        if samples > frameSamples { samples = frameSamples }
         if samples % 2 != 0 { samples -= 1 }
         return samples
     }
@@ -96,8 +119,8 @@ enum IntercomProtocol {
     }
 
     // MARK: - Control messages (UTF-8 text, "|" separated)
-    // Client -> Host:  HELLO|<name> | FLOOR_REQ | FLOOR_REL | BYE | PING
-    // Host -> Clients: WELCOME|<yourId>|<hostName>|<groupCode>
+    // Client -> Host:  HELLO|<name>|<appVersion> | FLOOR_REQ | FLOOR_REL | BYE | PING
+    // Host -> Clients: WELCOME|<yourId>|<hostName>|<groupCode>|<appVersion>
     //                  ROSTER|<id>:<name>,<id>:<name>,...
     //                  SPEAKER|<id>          (-1 = nobody, 0 = host)
     //                  DENIED                (floor busy)
@@ -107,6 +130,9 @@ enum IntercomProtocol {
     // stale roster. groupCode is a fresh 4-digit code per session shown
     // on host screen, join button and joined screen. Older peers ignore
     // PING/PONG and the extra WELCOME field.
+    // v1.5: HELLO/WELCOME carry the app version as a trailing field;
+    // a missing/different version means the peer still speaks 16 kHz
+    // audio and both sides warn "install 1.5 on the other phone".
     static let msgHello = "HELLO"
     static let msgFloorReq = "FLOOR_REQ"
     static let msgFloorRel = "FLOOR_REL"
@@ -201,7 +227,7 @@ enum ProtocolSelfTest {
         // ADPCM roundtrip on a 440 Hz sine, one packet dropped mid-stream.
         var encoder = Adpcm()
         var decoder = Adpcm()
-        let packetSamples = 480
+        let packetSamples = IntercomProtocol.frameSamples
         var totalError = 0.0
         var totalSignal = 0.0
         var phase = 0.0
@@ -210,7 +236,7 @@ enum ProtocolSelfTest {
             for _ in 0..<packetSamples {
                 let v = sin(phase) * 12000.0
                 pcm.append(Int16(v))
-                phase += 2.0 * Double.pi * 440.0 / 16000.0
+                phase += 2.0 * Double.pi * 440.0 / Double(IntercomProtocol.sampleRate)
             }
             let snapPredictor = encoder.predictor
             let snapIndex = encoder.index

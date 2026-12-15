@@ -21,8 +21,15 @@ for mtu in [23, 100, 185, 247, 512] {
           "packet=\(packetBytes)B att=\(mtu - 3)B samples=\(samples)")
 }
 check("samplesPerPacket(23)==26", IntercomProtocol.samplesPerPacket(mtu: 23) == 26)
-check("samplesPerPacket(185)==350", IntercomProtocol.samplesPerPacket(mtu: 185) == 350)
-check("samplesPerPacket(247)==474", IntercomProtocol.samplesPerPacket(mtu: 247) == 474)
+check("samplesPerPacket(185)==320", IntercomProtocol.samplesPerPacket(mtu: 185) == 320)
+check("samplesPerPacket(247)==320", IntercomProtocol.samplesPerPacket(mtu: 247) == 320)
+check("v1.5 audio constants", IntercomProtocol.sampleRate == 8000
+      && IntercomProtocol.frameSamples == 320
+      && IntercomProtocol.frameMs == 40
+      && IntercomProtocol.jitterMinFrames == 2
+      && IntercomProtocol.jitterStartFrames == 3
+      && IntercomProtocol.jitterMaxFrames == 8
+      && IntercomProtocol.appVersion == "1.5")
 
 // Header roundtrip incl. sequence wrap.
 let pkt = IntercomProtocol.buildAudioPacket(
@@ -41,7 +48,7 @@ for frame in 0..<40 {
     var pcm: [Int16] = []
     for i in 0..<26 {
         let t = Double(frame * 26 + i)
-        pcm.append(Int16(9000.0 * sin(2.0 * Double.pi * 330.0 * t / 16000.0)))
+        pcm.append(Int16(9000.0 * sin(2.0 * Double.pi * 330.0 * t / 8000.0)))
     }
     let pred = encoder.predictor
     let idx = encoder.index

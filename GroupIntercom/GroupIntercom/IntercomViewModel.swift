@@ -52,6 +52,10 @@ final class IntercomViewModel: NSObject, ObservableObject {
     @Published private(set) var txPackets = 0
     @Published private(set) var rxPackets = 0
     @Published private(set) var txDropped = 0
+    // v1.5 audio diagnosis: shown in telemetry + STATUS so a screenshot
+    // proves where voice is being lost.
+    @Published private(set) var rxMissing = 0
+    @Published private(set) var mtuValue = 23
     // v1.4 UI: hands-free latch, mic mute, TX start (for the UI timer)
     @Published private(set) var latchLocked = false
     @Published private(set) var micMuted = false
@@ -88,6 +92,8 @@ final class IntercomViewModel: NSObject, ObservableObject {
     private var floorRetryTimer: Timer?
     private var rxLoggedOnce = false
     private var txDropLoggedOnce = false
+    private var peerVersionWarned = false
+    private var lastRxFrameSamples = IntercomProtocol.frameSamples
     private var actionInFlight = false
 
     // Host side
@@ -99,6 +105,8 @@ final class IntercomViewModel: NSObject, ObservableObject {
         var name: String = ""
         var subscribedAudio = false
         var subscribedControl = false
+        var appVersion = ""
+        var versionWarned = false
         var lastSeen = Date()
     }
     private var hostClients: [UUID: HostClient] = [:]
@@ -162,6 +170,23 @@ final class IntercomViewModel: NSObject, ObservableObject {
         }
     }
 
+    /// One STATUS line with the audio numbers, at burst end.
+    private func logAudioStats(_ why: String) {
+        log("Audio \(why): MTU \(mtuValue), TX \(txPackets) "
+            + "(dropped \(txDropped)), RX \(rxPackets) "
+            + "(missing \(rxMissing)), buffer underruns "
+            + "\(audio.underrunCount), jitter buffer "
+            + "\(audio.jitterTargetMs) ms.")
+    }
+
+    private func warnPeerVersion(_ peerVersion: String, _ peerName: String) {
+        guard peerVersion != IntercomProtocol.appVersion else { return }
+        log("WARNING: \(peerName) is running version "
+            + (peerVersion.isEmpty ? "1.4 or older" : peerVersion)
+            + " — voice will NOT work properly between versions. "
+            + "Install Version \(IntercomProtocol.appVersion) on BOTH phones.")
+    }
+
     // MARK: - Run Check
 
     func runCheck() {
@@ -181,7 +206,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
         lines.append(audio.outputVolumePercent > 0
             ? "✓ Volume \(audio.outputVolumePercent)%"
             : "✗ Volume is 0% — turn it up")
-        lines.append("• \(UIDevice.current.name), iOS \(UIDevice.current.systemVersion), app Version 1.4")
+        lines.append("• \(UIDevice.current.name), iOS \(UIDevice.current.systemVersion), app Version \(IntercomProtocol.appVersion)")
         checkLines = lines
         log("Check complete. Any ✗ line is the problem to fix first.")
         if !audio.micPermissionGranted {
@@ -229,7 +254,9 @@ final class IntercomViewModel: NSObject, ObservableObject {
         myId = IntercomProtocol.hostId
         speakerId = IntercomProtocol.noSpeaker
         groupCode = String(format: "%04d", Int.random(in: 1000...9999))
-        txPackets = 0; rxPackets = 0; txDropped = 0
+        txPackets = 0; rxPackets = 0; txDropped = 0; rxMissing = 0
+        peerVersionWarned = false
+        audio.resetAudioStats()
         rxLoggedOnce = false; txDropLoggedOnce = false
         lastRxSeq = [:]
         foundGroups = []
@@ -355,7 +382,9 @@ final class IntercomViewModel: NSObject, ObservableObject {
         controlSubscribed = false
         floorRequested = false
         lastRxSeq = [:]
-        txPackets = 0; rxPackets = 0; txDropped = 0
+        txPackets = 0; rxPackets = 0; txDropped = 0; rxMissing = 0
+        peerVersionWarned = false
+        audio.resetAudioStats()
         rxLoggedOnce = false; txDropLoggedOnce = false
         groupCode = group.code
         foundGroups = []
@@ -652,6 +681,15 @@ final class IntercomViewModel: NSObject, ObservableObject {
             }
         }
         audio.samplesPerPacket = IntercomProtocol.samplesPerPacket(mtu: mtu)
+        if mtu != mtuValue {
+            mtuValue = mtu
+            if inGroup || mode == .joining {
+                log("Link MTU \(mtu)."
+                    + (mtu < 100
+                        ? " WARNING: very small packet size — voice may chop. Move closer and rejoin."
+                        : ""))
+            }
+        }
     }
 
     private func sendMicChunk(_ samples: [Int16]) {
@@ -666,8 +704,9 @@ final class IntercomViewModel: NSObject, ObservableObject {
         txSeq = (txSeq + 1) & 0xFFFF
 
         if mode == .hosting {
-            notifyAudio(packet, to: nil) // all subscribed clients
-            txPackets += 1
+            if notifyAudio(packet, to: nil) { // all subscribed clients
+                txPackets += 1
+            }
         } else if mode == .client,
                   let peripheral = hostPeripheral,
                   let characteristic = audioCharacteristic {
@@ -698,9 +737,25 @@ final class IntercomViewModel: NSObject, ObservableObject {
     private func handleIncomingAudio(_ data: Data) {
         guard let header = IntercomProtocol.parseAudioPacket(data) else { return }
         if header.senderId == myId { return }
-        if !header.talkStart, let last = lastRxSeq[header.senderId],
-           !IntercomProtocol.seqNewer(header.seq, than: last) {
-            return // duplicate / out of order
+        if header.talkStart {
+            audio.notifyBurstStart()
+        }
+        if !header.talkStart, let last = lastRxSeq[header.senderId] {
+            if !IntercomProtocol.seqNewer(header.seq, than: last) {
+                return // duplicate / out of order
+            }
+            let gap = (header.seq - last) & 0xFFFF
+            if gap > 1 && gap < 32768 {
+                // Lost packets: count them, grow the jitter buffer,
+                // and fill their time with silence (concealment) so
+                // the voice does not chop or speed up (v1.5).
+                rxMissing += gap - 1
+                audio.notePacketLoss()
+                for _ in 0..<min(gap - 1, 4) {
+                    audio.play(pcm: [Int16](
+                        repeating: 0, count: lastRxFrameSamples))
+                }
+            }
         }
         lastRxSeq[header.senderId] = header.seq
         rxPackets += 1
@@ -710,7 +765,10 @@ final class IntercomViewModel: NSObject, ObservableObject {
         }
         decoder.setState(predictor: header.predictor, index: header.index)
         let pcm = decoder.decodeBlock(header.payload)
-        audio.play(pcm: pcm)
+        lastRxFrameSamples = pcm.count
+        if audio.play(pcm: pcm) {
+            rxMissing += 1 // playback queue dropped oldest: count it
+        }
     }
 
     private func stateText(_ state: CBManagerState) -> String {
@@ -930,7 +988,8 @@ extension IntercomViewModel: CBPeripheralDelegate {
     }
 
     private func sendHello() {
-        sendControlToHost(IntercomProtocol.msgHello + "|" + cachedName)
+        sendControlToHost(IntercomProtocol.msgHello + "|" + cachedName
+                          + "|" + IntercomProtocol.appVersion)
     }
 
     func sendControlToHost(_ message: String) {
@@ -964,8 +1023,15 @@ extension IntercomViewModel: CBPeripheralDelegate {
             if parts.count > 3, IntercomProtocol.isGroupCode(parts[3]) {
                 groupCode = parts[3]
             }
+            if !peerVersionWarned {
+                peerVersionWarned = true
+                warnPeerVersion(parts.count > 4 ? parts[4] : "",
+                                "The host phone")
+            }
+            updatePacketSize()
             log("You joined the group ✓ (host: \(hostName)"
-                + (groupCode.isEmpty ? "" : ", Code \(groupCode)") + ")")
+                + (groupCode.isEmpty ? "" : ", Code \(groupCode)")
+                + ", MTU \(mtuValue))")
         case IntercomProtocol.msgRoster:
             guard parts.count > 1 else { return }
             var parsed: [Member] = []
@@ -978,6 +1044,13 @@ extension IntercomViewModel: CBPeripheralDelegate {
             members = parsed
         case IntercomProtocol.msgSpeaker:
             guard parts.count > 1, let id = Int(parts[1]) else { return }
+            if id == IntercomProtocol.noSpeaker,
+               speakerId != IntercomProtocol.noSpeaker, speakerId != myId {
+                audio.notifyBurstEnd()
+                logAudioStats("after talk")
+            } else if id != IntercomProtocol.noSpeaker, id != myId {
+                audio.notifyBurstStart()
+            }
             speakerId = id
             if id == myId {
                 if pttHeld {
@@ -1076,7 +1149,8 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
             // Client may have HELLOed before subscribing and missed the
             // first WELCOME/ROSTER/SPEAKER. Resend all three now.
             sendControl(IntercomProtocol.msgWelcome + "|\(client.id)|"
-                        + cachedName + "|" + groupCode, to: [central])
+                        + cachedName + "|" + groupCode + "|"
+                        + IntercomProtocol.appVersion, to: [central])
             broadcastRoster()
             broadcastControl(IntercomProtocol.msgSpeaker + "|\(speakerId)")
         }
@@ -1130,6 +1204,11 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
         switch cmd {
         case IntercomProtocol.msgHello:
             let name = IntercomProtocol.sanitizeName(parts.count > 1 ? parts[1] : nil)
+            client.appVersion = parts.count > 2 ? parts[2] : ""
+            if !client.versionWarned {
+                client.versionWarned = true
+                warnPeerVersion(client.appVersion, name)
+            }
             if client.id < 0 {
                 let used = Set(hostClients.values.map { $0.id })
                 guard let freeId = (1..<IntercomProtocol.maxMembers)
@@ -1147,7 +1226,8 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
             }
             // WELCOME only to this client; roster + speaker to everyone.
             sendControl(IntercomProtocol.msgWelcome + "|\(client.id)|"
-                        + cachedName + "|" + groupCode,
+                        + cachedName + "|" + groupCode + "|"
+                        + IntercomProtocol.appVersion,
                         to: [central])
             broadcastRoster()
             broadcastControl(IntercomProtocol.msgSpeaker + "|\(speakerId)")
@@ -1214,6 +1294,15 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
     }
 
     func setSpeakerAsHost(_ id: Int) {
+        if id == IntercomProtocol.noSpeaker,
+           speakerId != IntercomProtocol.noSpeaker,
+           speakerId != IntercomProtocol.hostId {
+            audio.notifyBurstEnd()
+            logAudioStats("after talk")
+        } else if id != IntercomProtocol.noSpeaker,
+                  id != IntercomProtocol.hostId {
+            audio.notifyBurstStart()
+        }
         speakerId = id
         broadcastControl(IntercomProtocol.msgSpeaker + "|\(id)")
         burstDeadline?.cancel()
@@ -1287,11 +1376,13 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
     }
 
     /// Audio notify: realtime, drop if the BLE queue is full.
-    private func notifyAudio(_ data: Data, to centrals: [CBCentral]?) {
-        guard let characteristic = mutableAudioChar else { return }
+    /// Returns false (and counts the drop) when the queue is full.
+    @discardableResult
+    private func notifyAudio(_ data: Data, to centrals: [CBCentral]?) -> Bool {
+        guard let characteristic = mutableAudioChar else { return false }
         let targets = centrals ?? hostClients.values
             .filter { $0.subscribedAudio }.map { $0.central }
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { return false }
         let ok = peripheralManager.updateValue(
             data, for: characteristic, onSubscribedCentrals: targets)
         if !ok {
@@ -1301,5 +1392,6 @@ extension IntercomViewModel: CBPeripheralManagerDelegate {
                 log("WARNING: Bluetooth is busy, some voice packets are dropping. Move closer together.")
             }
         }
+        return ok
     }
 }

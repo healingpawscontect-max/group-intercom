@@ -201,7 +201,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Group Intercom")
                     .font(.system(size: 26, weight: .bold))
-                monoLabel("Version 1.4 · Bluetooth BLE", size: 10, color: Palette.slate)
+                monoLabel("Version 1.5 · Bluetooth BLE", size: 10, color: Palette.slate)
             }
             Spacer()
             RoundedRectangle(cornerRadius: 14)
@@ -246,9 +246,11 @@ struct ContentView: View {
 
     private var telemetryPill: some View {
         let codePart = vm.groupCode.isEmpty ? "No group" : "Group code \(vm.groupCode)"
-        var text = "BLE · \(codePart) · \(vm.members.count)/6 members"
+        var text = "BLE · \(codePart) · \(vm.members.count)/6"
+            + " · MTU \(vm.mtuValue)"
             + " · Sent \(vm.txPackets) · Recv \(vm.rxPackets)"
-        if vm.txDropped > 0 { text += " · Drop \(vm.txDropped)" }
+            + " · Drop \(vm.txDropped) · Miss \(vm.rxMissing)"
+            + " · Buf \(vm.audio.jitterTargetMs)ms"
         return HStack(spacing: 8) {
             Image(systemName: "antenna.radiowaves.left.and.right")
                 .font(.system(size: 12, weight: .semibold))
@@ -606,7 +608,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Live PTT")
                             .font(.system(size: 26, weight: .bold))
-                        monoLabel("Version 1.4 · Bluetooth BLE", size: 10,
+                        monoLabel("Version 1.5 · Bluetooth BLE", size: 10,
                                   color: Palette.slate)
                     }
                     Spacer()
@@ -809,7 +811,7 @@ struct ContentView: View {
                     .foregroundColor(stateColor)
                 monoLabel(header, size: 10, color: Palette.slate)
                 Spacer()
-                monoLabel("Sent \(vm.txPackets) · Recv \(vm.rxPackets)",
+                monoLabel("Sent \(vm.txPackets) · Recv \(vm.rxPackets) · Drop \(vm.txDropped) · Miss \(vm.rxMissing)",
                           size: 10, color: Palette.slateDim)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)

@@ -3,7 +3,7 @@ import Foundation
 /// IMA ADPCM codec — exact port of Android `Adpcm.java` (same tables,
 /// same math), so iPhone and Android audio packets decode identically.
 ///
-/// 16 kHz mono PCM16 -> 4 bits/sample (8 kB/s). Encoder/decoder state
+/// 8 kHz mono PCM16 -> 4 bits/sample (32 kbps, v1.5). Encoder/decoder state
 /// (predictor + step index) is exposed so every audio packet can carry a
 /// snapshot of the state at its start; each packet then decodes on its
 /// own and a lost BLE packet never corrupts the next one.
