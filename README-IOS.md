@@ -6,7 +6,7 @@ talk button to speak to the whole group. It works over Bluetooth Low Energy
 (BLE) only — **no internet, no SIM signal, no server**. Range is roughly
 10–30 metres, like any Bluetooth connection.
 
-This is the iPhone version (version 1.2, build 3, iOS 16 or newer). It speaks
+This is the iPhone version (version 1.3, build 4, iOS 16 or newer). It speaks
 the same protocol as the Android app, so **iPhone and Android phones can join
 the same group** — an Android phone can host and an iPhone can join, or the
 other way round.
@@ -207,3 +207,19 @@ khuli rakho (background me iOS Bluetooth rok deta hai). Pehli GitHub build
 me chhoti compile errors aa sakti hain kyunki code Mac ke baghair likha
 gaya hai — aisa ho to Actions run se **xcodebuild-log** download karke
 bhej do, usi se fix ho jayega.
+
+
+## v1.3 changes (cross-platform join fix)
+
+After the first real Android+iPhone test (phones ended up in different
+sessions, stale rosters, no audio either way): every group now has a
+fresh **4-digit code** shown on the host screen, the join button and
+the joined screen; a **CONNECTED banner** with member count + voice
+packet counters; **PING/PONG heartbeat** (silent link = "connection
+lost" within 10 s instead of a stale roster); scan list updates
+name/code from the scan response, dedupes by code and expires stale
+groups; HELLO waits for both CCCD subscriptions to confirm; audio
+packet never exceeds the negotiated MTU; stale sequence/playback
+state resets on leave/rejoin; mic-start failures are reported instead
+of claiming "the group can hear you". Protocol tests run in GitHub
+Actions (`Tests/main.swift`) before the app build.
