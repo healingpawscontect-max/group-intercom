@@ -52,6 +52,10 @@ final class IntercomViewModel: NSObject, ObservableObject {
     @Published private(set) var txPackets = 0
     @Published private(set) var rxPackets = 0
     @Published private(set) var txDropped = 0
+    // v1.4 UI: hands-free latch, mic mute, TX start (for the UI timer)
+    @Published private(set) var latchLocked = false
+    @Published private(set) var micMuted = false
+    @Published private(set) var txStartedAt: Date? = nil
 
     var inGroup: Bool { mode == .hosting || mode == .client }
     var someoneElseTalking: Bool {
@@ -177,7 +181,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
         lines.append(audio.outputVolumePercent > 0
             ? "✓ Volume \(audio.outputVolumePercent)%"
             : "✗ Volume is 0% — turn it up")
-        lines.append("• \(UIDevice.current.name), iOS \(UIDevice.current.systemVersion), app Version 1.3")
+        lines.append("• \(UIDevice.current.name), iOS \(UIDevice.current.systemVersion), app Version 1.4")
         checkLines = lines
         log("Check complete. Any ✗ line is the problem to fix first.")
         if !audio.micPermissionGranted {
@@ -383,6 +387,8 @@ final class IntercomViewModel: NSObject, ObservableObject {
     // MARK: - Leave
 
     func leaveGroup(silent: Bool = false) {
+        latchLocked = false
+        micMuted = false
         stopSpeakingLocally()
         pttHeld = false
         floorRequested = false
@@ -483,6 +489,10 @@ final class IntercomViewModel: NSObject, ObservableObject {
     func pttPressed() {
         guard !pttHeld else { return }
         pttHeld = true
+        if micMuted {
+            log("Mic muted — unmute to talk")
+            return
+        }
         switch mode {
         case .idle, .scanning, .joining:
             log("Create a group or join one first, then hold this button to talk.")
@@ -523,6 +533,8 @@ final class IntercomViewModel: NSObject, ObservableObject {
     }
 
     func pttReleased() {
+        // Latched TX survives the finger lifting off the button.
+        guard !latchLocked else { return }
         guard pttHeld else { return }
         pttHeld = false
         floorRetryTimer?.invalidate()
@@ -552,6 +564,46 @@ final class IntercomViewModel: NSObject, ObservableObject {
         }
     }
 
+    /// Hands-free latch: on = same as holding PTT (reuses pttPressed),
+    /// off = same as releasing it (reuses pttReleased).
+    func toggleLatch() {
+        if latchLocked {
+            latchLocked = false
+            pttReleased()
+            log("Latch off. TX closed.")
+            return
+        }
+        if micMuted {
+            log("Mic muted — unmute to talk")
+            return
+        }
+        guard inGroup else {
+            // Let pttPressed explain, then clear the held flag again.
+            pttPressed()
+            pttReleased()
+            return
+        }
+        latchLocked = true
+        pttPressed()
+        if iAmSpeaking || floorRequested {
+            log("Latch locked — hands-free TX. Tap Latch again to stop.")
+        }
+    }
+
+    /// Mic mute: muting mid-talk ends TX (and clears the latch) through
+    /// the normal pttReleased path, so the floor is freed properly.
+    func toggleMicMute() {
+        if micMuted {
+            micMuted = false
+            log("Mic live. Hold the button to talk.")
+            return
+        }
+        micMuted = true
+        latchLocked = false
+        pttReleased()
+        log("Mic muted — unmute to talk")
+    }
+
     private func startSpeakingLocally() {
         guard !iAmSpeaking else { return }
         encoder.reset()
@@ -568,6 +620,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
             return
         }
         iAmSpeaking = true
+        txStartedAt = Date()
         if members.count <= 1 {
             log("You are talking, but nobody else has joined yet.")
         } else {
@@ -580,6 +633,7 @@ final class IntercomViewModel: NSObject, ObservableObject {
             audio.stopMic()
             iAmSpeaking = false
         }
+        txStartedAt = nil
     }
 
     // MARK: - Audio packet send/receive
